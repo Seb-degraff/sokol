@@ -148,7 +148,7 @@
     noapi               | YES     | TODO  | TODO   | ---   | ---     | ---
     key+char events     | YES     | YES   | YES    | ---   | ---     | YES
     mouse events        | YES     | YES   | YES    | ---   | ---     | YES
-    touch events        | ---     | ---   | ---    | YES   | YES     | TES
+    touch events        | ---     | ---   | ---    | YES   | YES     | YES
     resized event       | YES     | YES   | YES    | YES   | YES     | YES
     iconifed/restored   | YES     | YES   | YES    | ---   | ---     | ---
     focused/unfocused   | YES     | YES   | YES    | ---   | ---     | YES
@@ -2256,7 +2256,7 @@ SOKOL_APP_API_DECL void sapp_set_mouse_cursor(sapp_mouse_cursor cursor);
 SOKOL_APP_API_DECL sapp_mouse_cursor sapp_get_mouse_cursor(void);
 /* associate a custom mouse cursor image to a sapp_mouse_cursor enum entry */
 SOKOL_APP_API_DECL sapp_mouse_cursor sapp_bind_mouse_cursor_image(sapp_mouse_cursor cursor, const sapp_image_desc* desc);
-/* restore the sapp_mouse_cursor enum entry to it's default system appearance */
+/* restore the sapp_mouse_cursor enum entry to its default system appearance */
 SOKOL_APP_API_DECL void sapp_unbind_mouse_cursor_image(sapp_mouse_cursor cursor);
 /* return the userdata pointer optionally provided in sapp_desc */
 SOKOL_APP_API_DECL void* sapp_userdata(void);
