@@ -28,13 +28,21 @@
 //    - resource bindings                   _sg_mtl_apply_pipeline / _sg_mtl_apply_bindings
 //    - uniform updates                     _sg_mtl_apply_uniforms / _sg_mtl_bind_uniform_buffers
 //    - draws and dispatches                _sg_mtl_draw_ex / _sg_mtl_dispatch
+//    - indirect draws and dispatches       _sg_mtl_draw_indirect / _sg_mtl_dispatch_indirect
 //    - debug groups                        _sg_mtl_push_debug_group / _sg_mtl_pop_debug_group
 //    - frame end and garbage collection    _sg_mtl_commit / _sg_mtl_garbage_collect
+//    - CPU/GPU hazards (issue #1675)       _sg_mtl_acquire_cmd_buffer / _sg_mtl_commit
+//
+//  All tests run with deferred command buffer completion: a committed command
+//  buffer stays in flight until sokol-gfx waits on the inflight-frame semaphore.
+//  teardown() fails a test if the mock saw a CPU write to, or a release of, a
+//  resource which an in-flight command buffer uses.
 //------------------------------------------------------------------------------
 #define SOKOL_IMPL
 #include "metal_mock.h"
 #include "sokol_gfx.h"
 #include "utest.h"
+#include <stdio.h>
 #include <string.h>
 
 #define T(b) EXPECT_TRUE(b)
@@ -83,11 +91,13 @@ typedef struct {
     bool force_managed_storage_mode;
     bool disable_validation;
     bool retained_cmd_buffer;
+    bool sync_completion;           // complete command buffers in -commit
 } setup_desc_t;
 
 static void setup_with(setup_desc_t s) {
     reset_log();
     metal_mock_setup();
+    metal_mock_set_deferred_completion(!s.sync_completion);
     if (s.non_apple_gpu) {
         metal_mock_set_supports_family(MTLGPUFamilyApple1, false);
     }
@@ -111,20 +121,45 @@ static void setup(void) {
     setup_with((setup_desc_t){0});
 }
 
-// teardown() is a macro so the call-log check can report through utest
+static void print_hazards(void) {
+    for (int i = 0; i < metal_mock_num_hazards(); i++) {
+        const metal_mock_hazard_t* h = metal_mock_hazard(i);
+        if (h) {
+            fprintf(stderr, "  hazard: %s, func: %s, label: '%s'\n",
+                metal_mock_hazard_kind_name(h->kind),
+                metal_mock_func_name(h->func),
+                h->label);
+        }
+    }
+}
+
+// teardown() and teardown_after_shutdown() are macros so the checks can
+// report through utest
 #define teardown() teardown_impl(utest_result)
-static void teardown_impl(int* utest_result) {
-    // completion handlers of uncommitted command buffers must run, otherwise
-    // sg_shutdown() blocks forever on the inflight-frame semaphore
-    metal_mock_complete_pending();
-    sg_shutdown();
+#define teardown_after_shutdown() teardown_after_shutdown_impl(utest_result)
+
+// for tests which call sg_shutdown() themselves
+static void teardown_after_shutdown_impl(int* utest_result) {
     // a truncated call log makes the call counts of a test meaningless
     T(!metal_mock_call_log_overflow());
+    // no CPU write to or release of a resource which the GPU still uses
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    // no wait on the inflight-frame semaphore which never returns
+    T(metal_mock_num_deadlocks() == 0);
     // sokol-gfx must return the device with the refcount it got it with,
     // the mock owns the only other reference
     T(metal_mock_retain_count(metal_mock_device()) == 1);
     metal_mock_drain_pool();
     metal_mock_shutdown();
+}
+
+static void teardown_impl(int* utest_result) {
+    // completion handlers of uncommitted command buffers must run, otherwise
+    // sg_shutdown() blocks forever on the inflight-frame semaphore
+    metal_mock_complete_pending();
+    sg_shutdown();
+    teardown_after_shutdown_impl(utest_result);
 }
 
 //== helpers ===================================================================
@@ -523,6 +558,10 @@ static const buffer_usage_case_t buffer_usage_cases[] = {
     { .usage = { .storage_buffer = true, .copy_src = true, .copy_dst = true }, .num_slots = 1 },
     { .usage = { .staging_buffer = true, .copy_src = true, .write_transient = true }, .num_slots = SG_NUM_INFLIGHT_FRAMES, .write_combined = true },
     { .usage = { .staging_index_buffer = true, .write_transient = true, .copy_src = true }, .num_slots = SG_NUM_INFLIGHT_FRAMES, .write_combined = true },
+    { .usage = { .indirect_buffer = true }, .with_data = true, .num_slots = 1 },
+    { .usage = { .indirect_buffer = true, .storage_buffer = true }, .num_slots = 1 },
+    { .usage = { .indirect_buffer = true, .write_transient = true }, .num_slots = SG_NUM_INFLIGHT_FRAMES, .write_combined = true },
+    { .usage = { .indirect_buffer = true, .write_unsealed = true }, .num_slots = 1, .write_combined = true },
 };
 
 static void check_buffer_usage_cases(int* utest_result, MTLResourceOptions expected_storage_mode) {
@@ -1136,6 +1175,19 @@ UTEST(sokol_gfx_metal, create_sampler_failed) {
 }
 
 //== shaders ===================================================================
+UTEST(sokol_gfx_metal, shader_texture_without_sampler) {
+    setup();
+    sg_shader shd = sg_make_shader(&(sg_shader_desc){
+        .vertex_func.source = "vs_source",
+        .fragment_func.source = "fs_source",
+        .views[0].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_UNFILTERABLE_FLOAT, .msl_texture_n = 0 },
+    });
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_VALID);
+    T(!logged(SG_LOGITEM_VALIDATION_FAILED));
+    teardown();
+}
+
 UTEST(sokol_gfx_metal, create_shader_from_source) {
     setup();
     sg_shader shd = make_shader();
@@ -2429,6 +2481,528 @@ UTEST(sokol_gfx_metal, dispatch) {
     teardown();
 }
 
+//== indirect draws and dispatches =============================================
+// non-indexed render pipeline, matches the default swapchain
+static sg_pipeline make_strip_pipeline(void) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = make_shader(),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+        .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+        .depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL,
+        .colors[0].pixel_format = SG_PIXELFORMAT_BGRA8,
+    });
+}
+
+// compute pipeline with one storage buffer at MSL buffer slot 8
+static sg_pipeline make_sbuf_compute_pipeline(bool readonly) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .compute = true,
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .compute_func.source = "cs",
+            .mtl_threads_per_threadgroup = { .x = 8, .y = 4, .z = 1 },
+            .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = readonly, .msl_buffer_n = 8 },
+        }),
+    });
+}
+
+UTEST(sokol_gfx_metal, draw_indirect) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .data = { .ptr = scratch, .size = 64 },
+    });
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = make_vbuf() });
+    metal_mock_clear_calls();
+    sg_draw_indirect(args, 16);
+    const metal_mock_call_t* call = metal_mock_last_call(METAL_MOCK_FUNC_drawPrimitivesIndirect);
+    T(call != 0);
+    T(call->args[0].u == MTLPrimitiveTypeTriangleStrip);
+    T(call->args[1].p == sg_mtl_query_buffer_info(args).buf[0]);
+    T(call->args[2].u == 16);
+    // the last item in the buffer
+    sg_draw_indirect(args, 64 - (int)sizeof(sg_draw_indirect_args));
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 2);
+    call = metal_mock_last_call(METAL_MOCK_FUNC_drawPrimitivesIndirect);
+    T(call->args[2].u == 48);
+    // no direct or indexed draws
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitives) == 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesBaseInstance) == 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawIndexedPrimitivesIndirect) == 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+UTEST(sokol_gfx_metal, draw_indirect_indexed) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = make_shader(),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+        .index_type = SG_INDEXTYPE_UINT32,
+        .depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL,
+        .colors[0].pixel_format = SG_PIXELFORMAT_BGRA8,
+    });
+    sg_buffer ibuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage.index_buffer = true,
+        .data = { .ptr = scratch, .size = 64 },
+    });
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .data = { .ptr = scratch, .size = 64 },
+    });
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){
+        .vertex_buffers[0] = make_vbuf(),
+        .index_buffer = ibuf,
+        .index_buffer_offset = 8,
+    });
+    metal_mock_clear_calls();
+    sg_draw_indirect(args, 20);
+    const metal_mock_call_t* call = metal_mock_last_call(METAL_MOCK_FUNC_drawIndexedPrimitivesIndirect);
+    T(call != 0);
+    T(call->args[0].u == MTLPrimitiveTypeTriangle);
+    T(call->args[1].u == MTLIndexTypeUInt32);
+    T(call->args[2].p == sg_mtl_query_buffer_info(ibuf).buf[0]);
+    // only the bind offset, the first index comes from the indirect args
+    T(call->args[3].u == 8);
+    T(call->args[4].p == sg_mtl_query_buffer_info(args).buf[0]);
+    T(call->args[5].u == 20);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawIndexedPrimitives) == 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// failed validation or a skipped draw must not reach Metal
+UTEST(sokol_gfx_metal, draw_indirect_rejected) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .data = { .ptr = scratch, .size = 32 },
+    });
+    sg_buffer failed_vbuf = sg_alloc_buffer();
+    sg_fail_buffer(failed_vbuf);
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = make_vbuf() });
+    metal_mock_clear_calls();
+    reset_log();
+    sg_draw_indirect(args, 2);                              // not a multiple of 4
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_MULTIPLE_4));
+    sg_draw_indirect(args, 20);                             // out of range
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE));
+    sg_draw_indirect(make_vbuf(), 0);                       // no indirect usage
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_USAGE));
+    // skipped draw because of a failed vertex buffer
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = failed_vbuf });
+    sg_draw_indirect(args, 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 0);
+    sg_end_pass();
+    sg_commit();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// a write_transient indirect buffer rotates through its slots, the draw
+// must use the MTLBuffer of the current slot
+UTEST(sokol_gfx_metal, draw_indirect_write_transient_slot) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer vbuf = make_vbuf();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 32,
+    });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    T(mtl_info.buf[0] != 0 && mtl_info.buf[1] != 0 && mtl_info.buf[0] != mtl_info.buf[1]);
+    const void* used[2] = {0};
+    for (int frame = 0; frame < 2; frame++) {
+        const sg_draw_indirect_args draw_args = { .num_elements = 3, .num_instances = 1 };
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = SG_RANGE(draw_args),
+            .dst.buffer = args,
+        });
+        const int slot = sg_mtl_query_buffer_info(args).active_slot;
+        sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+        sg_apply_pipeline(pip);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+        metal_mock_clear_calls();
+        sg_draw_indirect(args, 0);
+        const metal_mock_call_t* call = metal_mock_last_call(METAL_MOCK_FUNC_drawPrimitivesIndirect);
+        T(call != 0);
+        T(call->args[1].p == mtl_info.buf[slot]);
+        used[frame] = call->args[1].p;
+        // the recorded args are in the MTLBuffer the draw reads from
+        T(0 == memcmp(metal_mock_buffer_data(mtl_info.buf[slot]), &draw_args, sizeof(draw_args)));
+        sg_end_pass();
+        sg_commit();
+    }
+    T(used[0] != used[1]);
+    T(num_log_items == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// with managed storage, CPU-written indirect args must be flushed with
+// didModifyRange before the GPU reads them (vertex/index/storage buffers
+// are flushed in sg_apply_bindings(), indirect buffers are never bound)
+UTEST(sokol_gfx_metal, draw_indirect_managed_flush) {
+    setup_with((setup_desc_t){ .force_managed_storage_mode = true });
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 32,
+    });
+    const sg_draw_indirect_args draw_args = { .num_elements = 3, .num_instances = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){
+        .src.data = SG_RANGE(draw_args),
+        .dst = { .buffer = args, .offset = 16 },
+    });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    const void* mtl_buf = mtl_info.buf[mtl_info.active_slot];
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = make_vbuf() });
+    metal_mock_clear_calls();
+    sg_draw_indirect(args, 16);
+    // the flush must happen before the draw
+    const int flush_idx = metal_mock_find_call(METAL_MOCK_FUNC_didModifyRange, 0);
+    const int draw_idx = metal_mock_find_call(METAL_MOCK_FUNC_drawPrimitivesIndirect, 0);
+    T(flush_idx >= 0);
+    T(draw_idx >= 0);
+    T(flush_idx < draw_idx);
+    metal_mock_buffer_info_t info = {0};
+    T(metal_mock_buffer_info(mtl_buf, &info));
+    T(info.num_did_modify_range == 1);
+    T(info.last_modified_offset == 16);
+    T(info.last_modified_length == sizeof(draw_args));
+    // a second draw in the same frame doesn't flush again
+    sg_draw_indirect(args, 16);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_didModifyRange) == 1);
+    sg_end_pass();
+    sg_commit();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+UTEST(sokol_gfx_metal, dispatch_indirect) {
+    setup();
+    sg_pipeline pip = make_sbuf_compute_pipeline(true);
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view sview = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true },
+        .size = 32,
+    });
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = sview });
+    metal_mock_clear_calls();
+    sg_dispatch_indirect(args, 12);
+    const metal_mock_call_t* call = metal_mock_last_call(METAL_MOCK_FUNC_dispatchThreadgroupsIndirect);
+    T(call != 0);
+    T(call->args[0].p == sg_mtl_query_buffer_info(args).buf[0]);
+    T(call->args[1].u == 12);
+    // threads-per-threadgroup come from the shader desc
+    T(call->args[2].u == 8);
+    T(call->args[3].u == 4);
+    T(call->args[4].u == 1);
+    // the last item in the buffer
+    sg_dispatch_indirect(args, 32 - (int)sizeof(sg_dispatch_indirect_args));
+    const metal_mock_compute_encoder_state_t* state = metal_mock_compute_encoder_state();
+    T(state->num_indirect_dispatches == 2);
+    T(state->num_dispatches == 0);
+    T(state->last_threads_per_threadgroup.width == 8);
+    T(state->last_threads_per_threadgroup.height == 4);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+}
+
+// a compute dispatch writes the args through a storage buffer view, the
+// next dispatch in the same compute encoder reads them as indirect args
+UTEST(sokol_gfx_metal, dispatch_indirect_after_storage_write) {
+    setup();
+    sg_pipeline rw_pip = make_sbuf_compute_pipeline(false);
+    sg_pipeline ro_pip = make_sbuf_compute_pipeline(true);
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true },
+        .size = 16,
+    });
+    sg_view args_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = args });
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view sview = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    const void* mtl_args = sg_mtl_query_buffer_info(args).buf[0];
+    const int num_encoders = metal_mock_num_created(METAL_MOCK_OBJ_COMPUTE_ENCODER);
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    metal_mock_clear_calls();
+    sg_apply_pipeline(rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = args_view });
+    T(metal_mock_compute_encoder_state()->buffers[8].buffer == mtl_args);
+    sg_dispatch(1, 1, 1);
+    sg_apply_pipeline(ro_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = sview });
+    sg_dispatch_indirect(args, 0);
+    const int dispatch_idx = metal_mock_find_call(METAL_MOCK_FUNC_dispatchThreadgroups, 0);
+    const int indirect_idx = metal_mock_find_call(METAL_MOCK_FUNC_dispatchThreadgroupsIndirect, 0);
+    T(dispatch_idx >= 0);
+    T(indirect_idx > dispatch_idx);
+    T(metal_mock_call(indirect_idx)->args[0].p == mtl_args);
+    // both dispatches are recorded into the same compute encoder
+    T(metal_mock_call(indirect_idx)->obj == metal_mock_call(dispatch_idx)->obj);
+    sg_end_pass();
+    T(metal_mock_num_created(METAL_MOCK_OBJ_COMPUTE_ENCODER) == (num_encoders + 1));
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+}
+
+UTEST(sokol_gfx_metal, dispatch_indirect_managed_flush) {
+    setup_with((setup_desc_t){ .force_managed_storage_mode = true });
+    sg_pipeline pip = make_sbuf_compute_pipeline(true);
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view sview = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 16,
+    });
+    const sg_dispatch_indirect_args dispatch_args = { .num_groups_x = 4, .num_groups_y = 2, .num_groups_z = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){
+        .src.data = SG_RANGE(dispatch_args),
+        .dst.buffer = args,
+    });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    const void* mtl_buf = mtl_info.buf[mtl_info.active_slot];
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = sview });
+    metal_mock_clear_calls();
+    sg_dispatch_indirect(args, 0);
+    const int flush_idx = metal_mock_find_call(METAL_MOCK_FUNC_didModifyRange, 0);
+    const int dispatch_idx = metal_mock_find_call(METAL_MOCK_FUNC_dispatchThreadgroupsIndirect, 0);
+    T(flush_idx >= 0);
+    T(dispatch_idx >= 0);
+    T(flush_idx < dispatch_idx);
+    metal_mock_buffer_info_t info = {0};
+    T(metal_mock_buffer_info(mtl_buf, &info));
+    T(info.num_did_modify_range == 1);
+    T(info.last_modified_offset == 0);
+    T(info.last_modified_length == sizeof(dispatch_args));
+    sg_end_pass();
+    sg_commit();
+    teardown();
+}
+
+// an unwritten write_transient indirect buffer must not reach Metal, the
+// GPU would read stale args from another frame's slot
+UTEST(sokol_gfx_metal, draw_indirect_transient_not_written) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer vbuf = make_vbuf();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 32,
+    });
+    // frame 1: written and drawn
+    const sg_draw_indirect_args draw_args = { .num_elements = 3, .num_instances = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(draw_args), .dst.buffer = args });
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 1);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    // frame 2: not written, rejected
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    metal_mock_clear_calls();
+    reset_log();
+    sg_draw_indirect(args, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING));
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 0);
+    sg_end_pass();
+    sg_commit();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+UTEST(sokol_gfx_metal, dispatch_indirect_transient_not_written) {
+    setup();
+    sg_pipeline pip = make_sbuf_compute_pipeline(true);
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view sview = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 16,
+    });
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = sview });
+    metal_mock_clear_calls();
+    reset_log();
+    sg_dispatch_indirect(args, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING));
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_dispatchThreadgroupsIndirect) == 0);
+    T(metal_mock_compute_encoder_state()->num_indirect_dispatches == 0);
+    sg_end_pass();
+    sg_commit();
+    teardown();
+}
+
+// managed storage: a write_transient buffer which is bound as storage buffer
+// and used as indirect buffer is flushed once at bind time, not again at dispatch
+UTEST(sokol_gfx_metal, dispatch_indirect_managed_flush_bound_and_indirect) {
+    setup_with((setup_desc_t){ .force_managed_storage_mode = true });
+    sg_pipeline pip = make_sbuf_compute_pipeline(true);
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true, .write_transient = true },
+        .size = 16,
+    });
+    sg_view args_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = args });
+    const sg_dispatch_indirect_args dispatch_args = { .num_groups_x = 1, .num_groups_y = 1, .num_groups_z = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(dispatch_args), .dst.buffer = args });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    const void* mtl_buf = mtl_info.buf[mtl_info.active_slot];
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    metal_mock_clear_calls();
+    sg_apply_bindings(&(sg_bindings){ .views[0] = args_view });
+    sg_dispatch_indirect(args, 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_didModifyRange) == 1);
+    const int flush_idx = metal_mock_find_call(METAL_MOCK_FUNC_didModifyRange, 0);
+    const int dispatch_idx = metal_mock_find_call(METAL_MOCK_FUNC_dispatchThreadgroupsIndirect, 0);
+    T(flush_idx >= 0);
+    T(dispatch_idx > flush_idx);
+    T(metal_mock_call(flush_idx)->obj == mtl_buf);
+    T(metal_mock_call(dispatch_idx)->args[0].p == mtl_buf);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+}
+
+// managed storage: a write_unsealed indirect buffer is flushed when sealed,
+// the draw doesn't flush it again
+UTEST(sokol_gfx_metal, draw_indirect_managed_unsealed_no_flush) {
+    setup_with((setup_desc_t){ .force_managed_storage_mode = true });
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_unsealed = true },
+        .size = 32,
+    });
+    const sg_draw_indirect_args draw_args = { .num_elements = 3, .num_instances = 1 };
+    sg_write_buffer_unsealed(&(sg_write_buffer_desc){ .src.data = SG_RANGE(draw_args), .dst.buffer = args });
+    metal_mock_clear_calls();
+    sg_seal_buffer(args);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_didModifyRange) == 1);
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = make_vbuf() });
+    metal_mock_clear_calls();
+    sg_draw_indirect(args, 0);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_drawPrimitivesIndirect) == 1);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_didModifyRange) == 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_items == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// a write after an indirect draw in the same frame is rejected and must not
+// change the args which the already recorded draw reads
+UTEST(sokol_gfx_metal, draw_indirect_write_after_use_rejected) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_strip_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 32,
+    });
+    const sg_draw_indirect_args draw_args = { .num_elements = 3, .num_instances = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(draw_args), .dst.buffer = args });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    const void* mtl_buf = mtl_info.buf[mtl_info.active_slot];
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(&sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = make_vbuf() });
+    sg_draw_indirect(args, 0);
+    T(metal_mock_last_call(METAL_MOCK_FUNC_drawPrimitivesIndirect)->args[1].p == mtl_buf);
+    metal_mock_clear_calls();
+    reset_log();
+    const sg_draw_indirect_args other_args = { .num_elements = 6, .num_instances = 2 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(other_args), .dst.buffer = args });
+    T(logged(SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT));
+    // no slot rotation, no CPU access to the MTLBuffer, args unchanged
+    T(sg_mtl_query_buffer_info(args).active_slot == mtl_info.active_slot);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_contents) == 0);
+    T(0 == memcmp(metal_mock_buffer_data(mtl_buf), &draw_args, sizeof(draw_args)));
+    sg_end_pass();
+    sg_commit();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+UTEST(sokol_gfx_metal, dispatch_indirect_write_after_use_rejected) {
+    setup();
+    sg_pipeline pip = make_sbuf_compute_pipeline(true);
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view sview = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .write_transient = true },
+        .size = 16,
+    });
+    const sg_dispatch_indirect_args dispatch_args = { .num_groups_x = 4, .num_groups_y = 2, .num_groups_z = 1 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(dispatch_args), .dst.buffer = args });
+    const sg_mtl_buffer_info mtl_info = sg_mtl_query_buffer_info(args);
+    const void* mtl_buf = mtl_info.buf[mtl_info.active_slot];
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = sview });
+    sg_dispatch_indirect(args, 0);
+    T(metal_mock_compute_encoder_state()->num_indirect_dispatches == 1);
+    sg_end_pass();
+    // also rejected after the compute pass, the GPU hasn't run the dispatch yet
+    metal_mock_clear_calls();
+    reset_log();
+    const sg_dispatch_indirect_args other_args = { .num_groups_x = 8, .num_groups_y = 8, .num_groups_z = 8 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(other_args), .dst.buffer = args });
+    T(logged(SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT));
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_contents) == 0);
+    T(0 == memcmp(metal_mock_buffer_data(mtl_buf), &dispatch_args, sizeof(dispatch_args)));
+    // the next frame writes into the other slot
+    sg_commit();
+    reset_log();
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(other_args), .dst.buffer = args });
+    T(num_log_items == 0);
+    const int new_slot = sg_mtl_query_buffer_info(args).active_slot;
+    T(new_slot != mtl_info.active_slot);
+    T(0 == memcmp(metal_mock_buffer_data(mtl_info.buf[new_slot]), &other_args, sizeof(other_args)));
+    T(0 == memcmp(metal_mock_buffer_data(mtl_buf), &dispatch_args, sizeof(dispatch_args)));
+    teardown();
+}
+
 UTEST(sokol_gfx_metal, debug_groups) {
     setup();
     swapchain_t sc = make_swapchain(64, 32, 1, true);
@@ -2510,20 +3084,22 @@ UTEST(sokol_gfx_metal, copy_buffer_to_buffer) {
     const void* mtl_src = active_mtl_buf(src);
     const void* mtl_dst = active_mtl_buf(dst);
     T(sg_mtl_query_buffer_info(src).active_slot == 1);
+    // the staging write has acquired the frame's command buffer already
+    const metal_mock_call_t* enqueue_call = metal_mock_last_call(METAL_MOCK_FUNC_enqueue);
+    T(enqueue_call != 0);
+    const void* cmd_buf = enqueue_call ? enqueue_call->obj : 0;
     metal_mock_clear_calls();
     sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
         .src = { .buffer = src, .offset = 16 },
         .dst = { .buffer = dst, .offset = 64 },
         .size = 128,
     });
-    // outside a pass: command buffer, then blit encoder, then the copy
-    const int i_cmdbuf = metal_mock_find_call(METAL_MOCK_FUNC_commandBufferWithUnretainedReferences, 0);
-    const int i_enqueue = metal_mock_find_call(METAL_MOCK_FUNC_enqueue, 0);
-    const int i_handler = metal_mock_find_call(METAL_MOCK_FUNC_addCompletedHandler, 0);
+    // outside a pass: blit encoder in the existing command buffer, then the copy
     const int i_blit = metal_mock_find_call(METAL_MOCK_FUNC_blitCommandEncoder, 0);
     const int i_copy = metal_mock_find_call(METAL_MOCK_FUNC_copyFromBufferToBuffer, 0);
-    T(i_cmdbuf == 0);
-    T(i_cmdbuf < i_enqueue && i_enqueue < i_handler && i_handler < i_blit && i_blit < i_copy);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_commandBufferWithUnretainedReferences) == 0);
+    T(i_blit == 0);
+    T(i_blit < i_copy);
     T(metal_mock_count_calls(METAL_MOCK_FUNC_blitCommandEncoder) == 1);
     T(metal_mock_count_calls(METAL_MOCK_FUNC_endEncoding) == 0);
     // shared storage: no flush of the source range
@@ -2531,7 +3107,7 @@ UTEST(sokol_gfx_metal, copy_buffer_to_buffer) {
     const metal_mock_call_t* call = metal_mock_call(i_copy);
     const void* blit_enc = call->obj;
     T(metal_mock_is_object(METAL_MOCK_OBJ_BLIT_ENCODER, blit_enc));
-    T(metal_mock_call(i_blit)->obj == metal_mock_call(i_enqueue)->obj);
+    T(metal_mock_call(i_blit)->obj == cmd_buf);
     T(call->args[0].p == mtl_src);
     T(call->args[1].u == 16);
     T(call->args[2].p == mtl_dst);
@@ -2545,7 +3121,7 @@ UTEST(sokol_gfx_metal, copy_buffer_to_buffer) {
         .dst.buffer = dst,
         .size = 4,
     });
-    T(metal_mock_count_calls(METAL_MOCK_FUNC_commandBufferWithUnretainedReferences) == 1);
+    T(metal_mock_count_calls(METAL_MOCK_FUNC_commandBufferWithUnretainedReferences) == 0);
     T(metal_mock_count_calls(METAL_MOCK_FUNC_blitCommandEncoder) == 1);
     T(metal_mock_last_call(METAL_MOCK_FUNC_copyFromBufferToBuffer)->obj == blit_enc);
     T(metal_mock_blit_encoder_state()->num_buffer_copies == 2);
@@ -2572,12 +3148,13 @@ UTEST(sokol_gfx_metal, copy_buffer_to_buffer) {
 UTEST(sokol_gfx_metal, copy_buffer_to_buffer_retained_cmd_buffer) {
     setup_with((setup_desc_t){ .retained_cmd_buffer = true });
     fill_pattern(3);
+    // the staging write and the copy share one command buffer
+    metal_mock_clear_calls();
     sg_buffer src = make_staging_buffer(64);
     sg_buffer dst = sg_make_buffer(&(sg_buffer_desc){
         .usage = { .vertex_buffer = true, .copy_dst = true },
         .size = 64,
     });
-    metal_mock_clear_calls();
     sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
         .src.buffer = src, .dst.buffer = dst, .size = 64,
     });
@@ -2672,12 +3249,13 @@ UTEST(sokol_gfx_metal, blit_encoder_ended_before_render_pass) {
     setup();
     swapchain_t sc = make_swapchain(64, 32, 1, true);
     fill_pattern(5);
+    // the staging write acquires the command buffer for the whole frame
+    metal_mock_clear_calls();
     sg_buffer src = make_staging_buffer(64);
     sg_buffer dst = sg_make_buffer(&(sg_buffer_desc){
         .usage = { .vertex_buffer = true, .copy_dst = true },
         .size = 64,
     });
-    metal_mock_clear_calls();
     sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
         .src.buffer = src, .dst.buffer = dst, .size = 64,
     });
@@ -2720,12 +3298,13 @@ UTEST(sokol_gfx_metal, blit_encoder_ended_before_render_pass) {
 UTEST(sokol_gfx_metal, blit_encoder_ended_before_compute_pass) {
     setup();
     fill_pattern(6);
+    // the staging write acquires the command buffer for the whole frame
+    metal_mock_clear_calls();
     sg_buffer src = make_staging_buffer(64);
     sg_buffer dst = sg_make_buffer(&(sg_buffer_desc){
         .usage = { .storage_buffer = true, .copy_dst = true },
         .size = 64,
     });
-    metal_mock_clear_calls();
     sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
         .src.buffer = src, .dst.buffer = dst, .size = 64,
     });
@@ -3182,10 +3761,11 @@ UTEST(sokol_gfx_metal, copy_image_to_image_uses_active_slot) {
 UTEST(sokol_gfx_metal, copy_image_to_image_and_buffer_to_image_share_encoder) {
     setup();
     fill_pattern(7);
+    // the staging write acquires the command buffer for the whole frame
+    metal_mock_clear_calls();
     sg_buffer buf = make_staging_buffer(1024);
     sg_image src = make_copy_src_image(SG_IMAGETYPE_2D, 16, 16, 1, 1);
     sg_image dst = make_copy_dst_image(SG_IMAGETYPE_2D, 16, 16, 1, 1);
-    metal_mock_clear_calls();
     sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){ .src.buffer = buf, .dst.image = src });
     sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
     T(!logged(SG_LOGITEM_VALIDATION_FAILED));
@@ -3531,6 +4111,297 @@ UTEST(sokol_gfx_metal, offscreen_pass_array_slices) {
     sg_commit();
     T(num_log_items == 0);
     teardown();
+}
+
+//== CPU/GPU hazards (issue #1675) =============================================
+// The mock keeps committed command buffers in flight until sokol-gfx waits on
+// the inflight-frame semaphore, see "GPU timeline and hazard tracking" in
+// metal_mock.h. teardown() also checks for hazards, the tests below check
+// explicitly to document the intent.
+
+// one swapchain pass which draws with the given bindings
+static void draw_frame(const swapchain_t* sc, sg_pipeline pip, const sg_bindings* bnd, const sg_range* uniforms) {
+    sg_begin_pass(&(sg_pass){ .swapchain = swapchain(sc) });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(bnd);
+    if (uniforms) {
+        sg_apply_uniforms(0, uniforms);
+    }
+    sg_draw(0, 3, 1);
+    sg_end_pass();
+}
+
+// a fragment-stage texture with sampler
+static sg_shader make_fs_texture_shader(void) {
+    return sg_make_shader(&(sg_shader_desc){
+        .vertex_func.source = "vs",
+        .fragment_func.source = "fs",
+        .views[0].texture = {
+            .stage = SG_SHADERSTAGE_FRAGMENT,
+            .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_FLOAT,
+            .msl_texture_n = 0,
+        },
+        .samplers[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .sampler_type = SG_SAMPLERTYPE_FILTERING, .msl_sampler_n = 0 },
+        .texture_sampler_pairs[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .view_slot = 0, .sampler_slot = 0 },
+    });
+}
+
+// mock self-test: a CPU write to a buffer which an in-flight command buffer uses
+UTEST(sokol_gfx_metal, hazard_detection_cpu_write) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(make_shader());
+    sg_buffer vbuf = make_vbuf();
+    draw_frame(&sc, pip, &(sg_bindings){ .vertex_buffers[0] = vbuf }, 0);
+    sg_commit();
+    // nothing waits on the frame, so it stays in flight
+    T(metal_mock_num_inflight() == 1);
+    const void* mtl_vbuf = sg_mtl_query_buffer_info(vbuf).buf[0];
+    (void)[(__bridge id<MTLBuffer>)mtl_vbuf contents];
+    T(metal_mock_num_hazards() == 1);
+    const metal_mock_hazard_t* h = metal_mock_hazard(0);
+    T(h != 0);
+    if (h) {
+        T(h->kind == METAL_MOCK_HAZARD_CPU_WRITE);
+        T(h->func == METAL_MOCK_FUNC_contents);
+        T(h->obj == mtl_vbuf);
+        T_LABEL(h->label, "vbuf.0");
+    }
+    // no hazard after the command buffer has completed
+    metal_mock_clear_hazards();
+    T(metal_mock_complete_oldest());
+    T(metal_mock_num_inflight() == 0);
+    (void)[(__bridge id<MTLBuffer>)mtl_vbuf contents];
+    T(metal_mock_num_hazards() == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// mock self-test: free a texture which an in-flight command buffer uses, the
+// test records the command buffer itself (sokol-gfx keeps its own resources alive)
+UTEST(sokol_gfx_metal, hazard_detection_release) {
+    setup();
+    const void* src_tex = metal_mock_create_texture(16, 16, MTLPixelFormatRGBA8Unorm, 1);
+    const void* dst_tex = metal_mock_create_texture(16, 16, MTLPixelFormatRGBA8Unorm, 1);
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)sg_mtl_command_queue();
+    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+    id<MTLBlitCommandEncoder> enc = [cmd_buf blitCommandEncoder];
+    [enc copyFromTexture:(__bridge id<MTLTexture>)src_tex
+        sourceSlice:0
+        sourceLevel:0
+        sourceOrigin:MTLOriginMake(0, 0, 0)
+        sourceSize:MTLSizeMake(16, 16, 1)
+        toTexture:(__bridge id<MTLTexture>)dst_tex
+        destinationSlice:0
+        destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [enc endEncoding];
+    [cmd_buf commit];
+    T(metal_mock_num_inflight() == 1);
+    // a CPU write to the copy destination is a hazard too
+    [(__bridge id<MTLTexture>)dst_tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4)
+        mipmapLevel:0
+        slice:0
+        withBytes:scratch
+        bytesPerRow:16
+        bytesPerImage:0];
+    T(metal_mock_num_hazards() == 1);
+    metal_mock_release(src_tex);
+    T(metal_mock_num_hazards() == 2);
+    const metal_mock_hazard_t* h0 = metal_mock_hazard(0);
+    const metal_mock_hazard_t* h1 = metal_mock_hazard(1);
+    T(h0 && (h0->kind == METAL_MOCK_HAZARD_CPU_WRITE) && (h0->func == METAL_MOCK_FUNC_replaceRegion) && (h0->obj == dst_tex));
+    T(h1 && (h1->kind == METAL_MOCK_HAZARD_RELEASE) && (h1->obj == src_tex));
+    // no hazard after the command buffer has completed
+    T(metal_mock_complete_oldest());
+    metal_mock_release(dst_tex);
+    T(metal_mock_num_hazards() == 2);
+    metal_mock_clear_hazards();
+    teardown();
+}
+
+// the reproducer from issue #1675: write a transient buffer before the
+// frame's first pass, while the GPU still reads older frames
+UTEST(sokol_gfx_metal, hazard_write_buffer_transient_before_pass) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(make_shader());
+    sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .vertex_buffer = true, .write_transient = true },
+        .size = 64,
+        .label = "vbuf",
+    });
+    for (int frame = 0; frame < 3 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        fill_pattern((uint8_t)frame);
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = { .ptr = pattern, .size = 64 },
+            .dst.buffer = vbuf,
+        });
+        // the write must wait until the GPU has released the slot
+        T(metal_mock_num_inflight() < SG_NUM_INFLIGHT_FRAMES);
+        draw_frame(&sc, pip, &(sg_bindings){ .vertex_buffers[0] = vbuf }, 0);
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// same as above with sg_write_image_transient()
+UTEST(sokol_gfx_metal, hazard_write_image_transient_before_pass) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(make_fs_texture_shader());
+    sg_buffer vbuf = make_vbuf();
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+        .usage.write_transient = true,
+        .label = "img",
+    });
+    sg_view view = make_texture_view(img);
+    sg_sampler smp = sg_make_sampler(&(sg_sampler_desc){0});
+    for (int frame = 0; frame < 3 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        sg_write_image_transient(&(sg_write_image_desc){
+            .src.data = { .ptr = scratch, .size = 16 * 16 * 4 },
+            .dst.image = img,
+        });
+        T(metal_mock_num_inflight() < SG_NUM_INFLIGHT_FRAMES);
+        draw_frame(&sc, pip, &(sg_bindings){
+            .vertex_buffers[0] = vbuf,
+            .views[0] = view,
+            .samplers[0] = smp,
+        }, 0);
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// frames which only write must also count as frames in flight
+UTEST(sokol_gfx_metal, hazard_write_buffer_transient_frames_without_pass) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(make_shader());
+    sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .vertex_buffer = true, .write_transient = true },
+        .size = 64,
+        .label = "vbuf",
+    });
+    for (int frame = 0; frame < 4 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = { .ptr = pattern, .size = 64 },
+            .dst.buffer = vbuf,
+        });
+        T(metal_mock_num_inflight() < SG_NUM_INFLIGHT_FRAMES);
+        // only every other frame draws
+        if (0 == (frame & 1)) {
+            draw_frame(&sc, pip, &(sg_bindings){ .vertex_buffers[0] = vbuf }, 0);
+        }
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// write a staging buffer before a copy, every frame
+UTEST(sokol_gfx_metal, hazard_staging_write_before_copy) {
+    setup();
+    sg_buffer dst = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .copy_dst = true },
+        .size = 64,
+    });
+    sg_buffer src = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .staging_buffer = true, .copy_src = true, .write_transient = true },
+        .size = 64,
+        .label = "staging",
+    });
+    for (int frame = 0; frame < 3 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = { .ptr = pattern, .size = 64 },
+            .dst.buffer = src,
+        });
+        T(metal_mock_num_inflight() < SG_NUM_INFLIGHT_FRAMES);
+        sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
+            .src.buffer = src, .dst.buffer = dst, .size = 64,
+        });
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    teardown();
+}
+
+// A frame without passes or copies commits no command buffer. The next
+// frame must not reuse a uniform buffer which the GPU still reads.
+UTEST(sokol_gfx_metal, hazard_uniforms_after_empty_frame) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(sg_make_shader(&(sg_shader_desc){
+        .vertex_func.source = "vs",
+        .fragment_func.source = "fs",
+        .uniform_blocks[0] = { .stage = SG_SHADERSTAGE_VERTEX, .size = 64, .msl_buffer_n = 0 },
+    }));
+    sg_buffer vbuf = make_vbuf();
+    for (int frame = 0; frame < 4 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        if (0 == (frame & 1)) {
+            draw_frame(&sc, pip, &(sg_bindings){ .vertex_buffers[0] = vbuf }, &(sg_range){ .ptr = scratch, .size = 64 });
+        }
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    metal_mock_clear_hazards();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// A destroyed buffer must stay alive while the GPU uses it, also when the
+// following frames commit no command buffer.
+UTEST(sokol_gfx_metal, hazard_release_after_empty_frames) {
+    setup();
+    swapchain_t sc = make_swapchain(64, 32, 1, true);
+    sg_pipeline pip = make_pipeline(make_shader());
+    sg_buffer vbuf = make_vbuf();
+    draw_frame(&sc, pip, &(sg_bindings){ .vertex_buffers[0] = vbuf }, 0);
+    sg_destroy_buffer(vbuf);
+    sg_commit();
+    for (int frame = 0; frame < 2 * SG_NUM_INFLIGHT_FRAMES; frame++) {
+        sg_commit();
+    }
+    print_hazards();
+    T(metal_mock_num_hazards() == 0);
+    metal_mock_clear_hazards();
+    teardown();
+    discard_swapchain(&sc);
+}
+
+// sg_shutdown() without sg_commit() after a transient write: the write has
+// acquired a command buffer, sg_shutdown() must not wait forever for it
+UTEST(sokol_gfx_metal, shutdown_after_uncommitted_write) {
+    setup();
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .write_transient = true },
+        .size = 64,
+    });
+    sg_write_buffer_transient(&(sg_write_buffer_desc){
+        .src.data = { .ptr = pattern, .size = 64 },
+        .dst.buffer = buf,
+    });
+    // unlike teardown(), don't run the completion handlers first
+    sg_shutdown();
+    T(metal_mock_num_deadlocks() == 0);
+    // drop a never committed command buffer before its handler can run,
+    // the handler would signal the destroyed semaphore
+    metal_mock_drain_pool();
+    teardown_after_shutdown();
 }
 
 //== leak check ================================================================

@@ -1,5 +1,193 @@
 ## Updates
 
+### 11-Dec-2026
+
+- sokol_gfx.h various bugfixes in the Metal backend:
+    - bugfix: `sg_write_buffer_transient()` and `sg_write_image_transient()`
+      could copy data into GPU resources that are still in use by the GPU
+      (this is actually an ancient bug going all the way back to the
+      beginnings of the Metal backend). Many thanks to @ricardobeat
+      for discovering and raising the (rather embarrasing) issue!
+    - related but less critical: a similar write hazard happened
+      on the internal per-frame uniform buffers when `sg_commit()`
+      was called on an 'empty' frame
+    - and another fix for a fairly esoteric issue: `sg_shutdown()`
+      might hang when it was called 'in the middle of a frame'
+      (e.g. before `sg_commit()` was called)
+
+  Issue: https://github.com/floooh/sokol/issues/1675
+  PR: https://github.com/floooh/sokol/pull/1676
+
+### 07-Dec-2026
+
+- sokol_gfx.h: fixed clearing render pass attachments with integer pixel formats
+  (`SG_PIXELFORMAT_*UI` and `SG_PIXELFORMAT_*SI`) in the GL and Vulkan backends.
+
+  The validation layer now checks the clear values for integer attachments
+  in `sg_begin_pass()`: the clear value components must be whole numbers
+  in the value range of the pixel format, and for 32-bit integer formats the
+  value range is limited to +/-(1<<24) (since this is the largest range where
+  a float can represent all integer values).
+
+  Also see the new documentation section in the `sg_pass_action` header comment.
+
+  Behaviour change: the default clear color is now black `{ 0.0f, 0.0f, 0.0f,
+  1.0f }`, this had to be changed because the default clear color isn't valid
+  for integer pixel formats.
+
+  Issue: https://github.com/floooh/sokol/issues/1670
+  PR: https://github.com/floooh/sokol/pull/1672
+
+  Many thanks to @Temtaime for raising the issue!
+
+### 06-Dec-2026
+
+- sokol_app.h: key up/down events (`SAPP_EVENTTYPE_KEY_UP` and `SAPP_EVENTTYPE_KEY_DOWN`)
+  now give the localized unicode code point of the key in `sapp_event.char_code`.
+  For instance on a German layout, a key up/down event key
+  `.key_code == SAPP_KEYCODE_Y` gives a `.char_code == 'z'` or
+  `.char_code = 'Z'` (when Shift/CapsLock is also active).
+
+  NOTE: this is only implemented for the desktop platforms and web, e.g. not
+  for iOS and Android.
+
+  The change comes with minor breaking key code mapping fixes:
+    - web: the `Quote` key now maps to `SAPP_KEYCODE_APOSTROPHE`
+      (was `SAPP_KEYCODE_GRAVE_ACCENT`)
+    - web/win32: the `IntlBackslash` key (the `<>` key next to left Shift
+      on ISO keyboards) now maps to `SAPP_KEYCODE_WORLD_1` (was
+      `SAPP_KEYCODE_INVALID` on web and `SAPP_KEYCODE_WORLD_2` on
+      win32).
+
+  Initially I wanted to add a new function `sapp_keycode_to_unicode()` similar
+  to the GLFW function `glfwGetKeyName()` which would have worked fine for native
+  platforms, but implementing this idea for the web turned into a massive pile
+  of dung (while populating the event `.char_code` field is quite trivial).
+
+  Issue: https://github.com/floooh/sokol/issues/1656
+  PR: https://github.com/floooh/sokol/pull/1671
+
+  Many thanks to @Seb-degraff for raising the issue!
+
+### 03-Dec-2026
+
+- sokol_gfx.h gl: removed two hot-path framebuffer-completeness checks
+  (one in `sg_begin_pass()` and one in `sg_copy_image_to_image()`).
+  Turns out that these calls may be quite expensive on WebGL2, and they
+  don't really add any value since the sokol-gfx validation layer
+  catches most of the issues which would lead to an incomplete framebuffer
+  anyway.
+
+  Issue: https://github.com/floooh/sokol/issues/1661
+  PR: https://github.com/floooh/sokol/pull/1669
+
+  Many thanks to @jiangbo for catching the issue!
+
+### 02-Dec-2026
+
+- some code cleanup and bug fixes in sokol_app.h:
+    - linux: the sokol-app Linux backend no longer crashes on shutdown when a custom
+      mouse cursor was still bound (also see PR https://github.com/floooh/sokol/pull/1650,
+      many thanks for @jiangbo for noticing this issue and providing a suggested fix)
+    - the shutdown code has been cleaned up across all platforms (e.g.
+      custom mouse cursors are now generally deinitialized before the window system
+      glue is teared down)
+    - macOS+iOS: various minor lifetime issue cleanups for non-ARC builds
+    - windows: sokol_main() now always gets UTF-8 encoded cmdline args, also
+      when the main() entry point is enforced via `SOKOL_WIN32_FORCE_MAIN`
+    - all public sokol_app.h functions except `sapp_is_valid()` and
+      and `sapp_android_get_native_activity()` assert for `_sapp.valid`
+      now
+    - private sokol-app functions no longer call public API functions,
+      and with this, some code restructuring (which makes the PR look
+      bigger than it actually is)
+    - the various platform entry points (main and WinMain) were cleaned
+      up, unified and moved to the end of sokol_app.h
+
+  PR: https://github.com/floooh/sokol/pull/1659
+
+- sokol_app.h android: fixed DPI scaling. `sapp_dpi_scale()` now returns the
+  display density divided by 160 dpi (e.g. 2.625 or 3.0 on modern Android phones).
+  With `sapp_desc.high_dpi = false` the framebuffer size is now the window size
+  divided by the display density (previously it was hardcoded to half the window size)
+
+  PR: https://github.com/floooh/sokol/pull/1666
+
+- sokol_gfx.h: added new 'explicit' depth formats `SG_PIXELFORMAT_DEPTH16` and
+  `SG_PIXELFORMAT_DEPTH32F`.
+
+  Issue: https://github.com/floooh/sokol/issues/1663
+  PR: https://github.com/floooh/sokol/pull/1667
+
+- sokol_args.h: various code review fixes and improved testing
+  (details are in the PR description)
+
+  Issue: https://github.com/floooh/sokol/issues/1660
+  PR: https://github.com/floooh/sokol/pull/1668
+
+### 21-Nov-2026
+
+- sokol_gfx.h: added indirect draw and dispatch on backends with
+  compute support (e.g. not on WebGL2 and macOS/iOS+GL):
+
+  - a new buffer usage `sg_buffer_usage.indirect_buffer` (usually combined
+    with `.storage_buffer` to let a compute shader write indirect draw/dispatch
+    args)
+  - two new functions `sg_draw_indirect(buf, offset)` and `sg_dispatch_indirect(buf, offset)`
+  - 'reference structs' for the indirect draw/dispatch argument
+    layout:
+        - `sg_draw_indirect_args`
+        - `sg_draw_indirect_indexed_args`
+        - `sg_dispatch_indirect_args`
+  - two new feature flags `sg_features.draw_indirect_base_instance`
+    and `sg_features.draw_indirect_index_buffer_offset` for portability
+    caveats on GL/GLES, WebGPU and Vulkan
+  - new trace hooks, frame stats and validation checks
+
+  For implementation details and caveats see the new documentation
+  section `ON INDIRECT DRAW AND DISPATCH` in sokol_gfx.h
+
+Related changes in other headers:
+
+- sokol_app.h: the WebGPU and Vulkan backends now request the optional
+  features `IndirectFirstInstance` and `drawIndirectFirstInstance`
+- sokol_cmdbuf.h: new functions `scb_draw_indirect()` and `scb_dispatch_indirect()`
+- sokol_gfx_imgui.h: shows the new feature flags, frame stats and
+  trace hook calls. Also some unrelated UI improvements in the debug UI:
+  the lists are now horizontally resizeable and the capture list selection
+  and hover state remain stable when debug-groups are collapsed.
+
+New sample (requires a WebGPU capable browser):
+
+- [draw-indirect-sapp](https://floooh.github.io/sokol-webgpu/player.html?name=draw-indirect)
+- [C source](https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.c)
+- [GLSL source](https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.glsl)
+
+PR: https://github.com/floooh/sokol/pull/1651
+
+### 10-Nov-2026
+
+- sokol_gfx.h: on non-GL backends, the validation code for `sg_shader_desc` now
+  allows texture views that are not associated with a sampler (e.g. texture-views
+  that are not referenced in the `sg_shader_desc.texture_sampler_pairs[]` array.
+  This relaxation enables the use of alternative shader cross-compilers that might
+  not care about GL-flavoured GLSL or the sokol_gfx.h GL backend.
+
+  PR: https://github.com/floooh/sokol/pull/1643
+
+  Many thanks to @squk!
+
+- sokol_gfx.h: the max number of sampler bindings in an `sg_apply_bindings()` call
+  has been bumbped from 12 to 14 (the size of `sg_bindings` stays at a nice round
+  256 because I removed the start- and end-canaries, which IMHO is an ok compromise)
+
+  NOTE that to actually make use of the raised limit you also need to update
+  the sokol-shdc binaries!
+
+  Related ticket: https://github.com/floooh/sokol/issues/1626
+  sokol PR: https://github.com/floooh/sokol/pull/1648
+  sokol-shdc PR: https://github.com/floooh/sokol-tools/pull/225
+
 ### 08-Nov-2026
 
 - sokol_gfx.h: Fix a behaviour bug caused by a too broad implementation of the idea
