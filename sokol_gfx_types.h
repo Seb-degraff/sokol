@@ -63,6 +63,8 @@ typedef enum sg_pixel_format {
 
     SG_PIXELFORMAT_DEPTH,
     SG_PIXELFORMAT_DEPTH_STENCIL,
+    SG_PIXELFORMAT_DEPTH16,
+    SG_PIXELFORMAT_DEPTH32F,
 
     // NOTE: don't put any new compressed format in front of here
     SG_PIXELFORMAT_BC1_RGBA,
@@ -144,6 +146,8 @@ static inline char* sg_pixel_format__to_str(sg_pixel_format val)
         case SG_PIXELFORMAT_RGBA32F: return "SG_PIXELFORMAT_RGBA32F";
         case SG_PIXELFORMAT_DEPTH: return "SG_PIXELFORMAT_DEPTH";
         case SG_PIXELFORMAT_DEPTH_STENCIL: return "SG_PIXELFORMAT_DEPTH_STENCIL";
+        case SG_PIXELFORMAT_DEPTH16: return "SG_PIXELFORMAT_DEPTH16";
+        case SG_PIXELFORMAT_DEPTH32F: return "SG_PIXELFORMAT_DEPTH32F";
         case SG_PIXELFORMAT_BC1_RGBA: return "SG_PIXELFORMAT_BC1_RGBA";
         case SG_PIXELFORMAT_BC2_RGBA: return "SG_PIXELFORMAT_BC2_RGBA";
         case SG_PIXELFORMAT_BC3_RGBA: return "SG_PIXELFORMAT_BC3_RGBA";
