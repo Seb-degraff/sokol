@@ -5835,6 +5835,100 @@ UTEST(sokol_gfx, apply_pipeline_resets_write_transient_flag) {
     sg_shutdown();
 }
 
+// pipeline without vertex buffers or index buffer and a shader with only a
+// uniform block, so the pipeline doesn't require any bindings
+static sg_pipeline create_uniforms_only_pipeline(void) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .uniform_blocks[0] = {
+                .stage = SG_SHADERSTAGE_FRAGMENT,
+                .size = 16,
+            },
+        }),
+    });
+}
+
+// sg_apply_bindings() with bindings the pipeline doesn't use (here a vertex
+// buffer for a pipeline without vertex layout) is redundant, but must not be
+// reported as missing bindings or uniforms in sg_draw()
+UTEST(sokol_gfx, draw_unused_bindings_ok) {
+    setup(&(sg_desc){0});
+    sg_pipeline pip = create_uniforms_only_pipeline();
+    sg_buffer vbuf = create_buffer();
+    sg_begin_pass(WRITE_TRANSIENT_TEST_PASS);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    const float ub[4] = {0};
+    sg_apply_uniforms(0, &SG_RANGE(ub));
+    // sg_apply_bindings() and sg_apply_uniforms() must have passed validation,
+    // otherwise sg_draw() would be skipped without validating
+    T(num_log_called == 0);
+    sg_draw(0, 3, 1);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// unused bindings must not hide a missing sg_apply_uniforms()
+UTEST(sokol_gfx, draw_unused_bindings_uniforms_missing) {
+    setup(&(sg_desc){0});
+    sg_pipeline pip = create_uniforms_only_pipeline();
+    sg_buffer vbuf = create_buffer();
+    sg_begin_pass(WRITE_TRANSIENT_TEST_PASS);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    T(num_log_called == 0);
+    sg_draw(0, 3, 1);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// sg_apply_uniforms() for a slot the shader doesn't declare is a silent no-op:
+// no validation error (no size check either, since there's no declared size),
+// the slot isn't marked as applied, and sg_draw() isn't skipped
+UTEST(sokol_gfx, draw_unused_uniform_slot_ok) {
+    setup(&(sg_desc){0});
+    sg_pipeline pip = create_uniforms_only_pipeline();
+    sg_begin_pass(WRITE_TRANSIENT_TEST_PASS);
+    sg_apply_pipeline(pip);
+    const float ub0[4] = {0};
+    const float ub1[8] = {0};
+    sg_apply_uniforms(0, &SG_RANGE(ub0));
+    sg_apply_uniforms(1, &SG_RANGE(ub1));
+    T(num_log_called == 0);
+    T(_sg.skipdraw_flags == 0);
+    T(_sg.validate.applied_bindings_and_uniforms == (1 << 0));
+    sg_draw(0, 3, 1);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// applying uniforms to an unused slot instead of the declared one must still
+// be reported as missing uniforms in sg_draw()
+UTEST(sokol_gfx, draw_wrong_uniform_slot_missing) {
+    setup(&(sg_desc){0});
+    sg_pipeline pip = create_uniforms_only_pipeline();
+    sg_begin_pass(WRITE_TRANSIENT_TEST_PASS);
+    sg_apply_pipeline(pip);
+    const float ub[4] = {0};
+    sg_apply_uniforms(1, &SG_RANGE(ub));
+    T(num_log_called == 0);
+    sg_draw(0, 3, 1);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
 // missing sg_write_image_transient() must be reported at sg_draw() time,
 // not at sg_apply_bindings() time
 UTEST(sokol_gfx, draw_write_image_transient_missing) {
@@ -8284,6 +8378,315 @@ UTEST(sokol_gfx, draw_indirect_write_buffer_transient_after_skipped_draw_ok) {
     reset_log_items();
     write_transient_indirect_buffer(buf);
     T(num_log_called == 0);
+    sg_commit();
+    sg_shutdown();
+}
+
+// sg_apply_stencil_ref() and sg_apply_blend_color() tests
+//
+// Both functions have the same validation rules, the tests run each
+// scenario for both functions.
+typedef struct {
+    void (*apply)(void);
+    sg_log_item renderpass_expected;
+    sg_log_item no_pipeline;
+    sg_log_item pipeline_alive;
+} dyn_case_t;
+
+static void dyn_apply_stencil_ref(void) {
+    sg_apply_stencil_ref(0x7F);
+}
+
+static void dyn_apply_blend_color(void) {
+    sg_apply_blend_color((sg_color){ 0.25f, 0.5f, 0.75f, 1.0f });
+}
+
+#define DYN_NUM_CASES (2)
+static const dyn_case_t dyn_cases[DYN_NUM_CASES] = {
+    {
+        .apply = dyn_apply_stencil_ref,
+        .renderpass_expected = SG_LOGITEM_VALIDATE_ASREF_RENDERPASS_EXPECTED,
+        .no_pipeline = SG_LOGITEM_VALIDATE_ASREF_NO_PIPELINE,
+        .pipeline_alive = SG_LOGITEM_VALIDATE_ASREF_PIPELINE_ALIVE,
+    },
+    {
+        .apply = dyn_apply_blend_color,
+        .renderpass_expected = SG_LOGITEM_VALIDATE_ABC_RENDERPASS_EXPECTED,
+        .no_pipeline = SG_LOGITEM_VALIDATE_ABC_NO_PIPELINE,
+        .pipeline_alive = SG_LOGITEM_VALIDATE_ABC_PIPELINE_ALIVE,
+    },
+};
+
+// valid calls before and after sg_apply_bindings() don't affect the next draw
+UTEST(sokol_gfx, dyn_state_ok) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        sg_pipeline pip = create_pipeline();
+        sg_buffer vbuf = create_buffer();
+        sg_begin_pass(ndv_render_pass());
+        sg_apply_pipeline(pip);
+        c->apply();
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+        c->apply();
+        c->apply();
+        T(ndv_next_draw_enabled());
+        sg_draw(0, 3, 1);
+        sg_end_pass();
+        sg_commit();
+        T(num_log_called == 0);
+        sg_shutdown();
+    }
+}
+
+// outside a pass the call is silently skipped
+UTEST(sokol_gfx, dyn_state_outside_pass_silent) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        sg_pipeline pip = create_pipeline();
+        c->apply();
+        T(num_log_called == 0);
+        // sg_end_pass() clears the applied pipeline
+        sg_begin_pass(ndv_render_pass());
+        sg_apply_pipeline(pip);
+        sg_end_pass();
+        c->apply();
+        T(num_log_called == 0);
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+UTEST(sokol_gfx, dyn_state_no_pipeline) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        sg_begin_pass(ndv_render_pass());
+        c->apply();
+        T(log_items[0] == c->no_pipeline);
+        T(log_items[1] == c->pipeline_alive);
+        T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+        T(num_log_called == 3);
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+UTEST(sokol_gfx, dyn_state_pipeline_alive) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        sg_pipeline pip = create_pipeline();
+        sg_begin_pass(ndv_render_pass());
+        sg_apply_pipeline(pip);
+        sg_destroy_pipeline(pip);
+        c->apply();
+        T(log_items[0] == c->pipeline_alive);
+        T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+        T(num_log_called == 2);
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+UTEST(sokol_gfx, dyn_state_renderpass_expected) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup_with_compute(&(sg_desc){0});
+        const ndv_setup_t s = ndv_create_compute_setup();
+        sg_begin_pass(ndv_compute_pass());
+        // without a pipeline all checks fail
+        c->apply();
+        T(log_items[0] == c->renderpass_expected);
+        T(log_items[1] == c->no_pipeline);
+        T(log_items[2] == c->pipeline_alive);
+        T(log_items[3] == SG_LOGITEM_VALIDATION_FAILED);
+        T(num_log_called == 4);
+        // with a compute pipeline
+        sg_apply_pipeline(s.pip_ok);
+        reset_log_items();
+        c->apply();
+        T(log_items[0] == c->renderpass_expected);
+        T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+        T(num_log_called == 2);
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+// after a failed sg_apply_pipeline() the previous pipeline stays applied,
+// the call is silently skipped and the next draw stays disabled
+UTEST(sokol_gfx, dyn_state_after_failed_apply_pipeline_silent) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        const ndv_setup_t s = ndv_create_render_setup();
+        sg_begin_pass(ndv_render_pass());
+        sg_apply_pipeline(s.pip_ok);
+        sg_apply_pipeline(s.pip_err);
+        T(num_log_called > 0);
+        reset_log_items();
+        c->apply();
+        T(num_log_called == 0);
+        T(!ndv_next_draw_enabled());
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+// a valid call doesn't clear an earlier sg_apply_bindings() or
+// sg_apply_uniforms() error
+UTEST(sokol_gfx, dyn_state_keeps_skipdraw_state) {
+    static const float ub_data[8] = {0};
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){0});
+        const ndv_setup_t s = ndv_create_render_setup();
+        sg_begin_pass(ndv_render_pass());
+        sg_apply_pipeline(s.pip_ok);
+        sg_apply_bindings(&s.bnd_err);
+        sg_apply_uniforms(0, &(sg_range){ .ptr = ub_data, .size = 16 });
+        sg_apply_uniforms(NDV_UB_LAST, &(sg_range){ .ptr = ub_data, .size = 32 });
+        T(!ndv_next_draw_enabled());
+        reset_log_items();
+        c->apply();
+        T(num_log_called == 0);
+        T(!ndv_next_draw_enabled());
+        sg_apply_bindings(&s.bnd_ok);
+        // wrong uniform block size
+        sg_apply_uniforms(0, &(sg_range){ .ptr = ub_data, .size = 8 });
+        T(!ndv_next_draw_enabled());
+        reset_log_items();
+        c->apply();
+        T(num_log_called == 0);
+        T(!ndv_next_draw_enabled());
+        sg_apply_uniforms(0, &(sg_range){ .ptr = ub_data, .size = 16 });
+        T(ndv_next_draw_enabled());
+        c->apply();
+        T(ndv_next_draw_enabled());
+        T(num_log_called == 0);
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+// with validation disabled, a missing or destroyed pipeline is silently
+// skipped and disables the next draw
+UTEST(sokol_gfx, dyn_state_no_validation) {
+    for (int i = 0; i < DYN_NUM_CASES; i++) {
+        const dyn_case_t* c = &dyn_cases[i];
+        setup(&(sg_desc){ .disable_validation = true });
+        sg_pipeline pip = create_pipeline();
+        sg_begin_pass(ndv_render_pass());
+        c->apply();
+        T(num_log_called == 0);
+        T(!ndv_next_draw_enabled());
+        sg_apply_pipeline(pip);
+        T(!_sg_skipdraw_pip());
+        sg_destroy_pipeline(pip);
+        c->apply();
+        T(num_log_called == 0);
+        T(_sg_skipdraw_pip());
+        sg_end_pass();
+        sg_commit();
+        sg_shutdown();
+    }
+}
+
+UTEST(sokol_gfx, dyn_state_stats) {
+    setup(&(sg_desc){0});
+    sg_pipeline pip = create_pipeline();
+    // calls outside a pass and rejected calls are also counted
+    sg_apply_stencil_ref(1);
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_blend_color((sg_color){0});
+    reset_log_items();
+    sg_apply_pipeline(pip);
+    sg_apply_stencil_ref(2);
+    sg_apply_stencil_ref(3);
+    sg_apply_blend_color((sg_color){ 1.0f, 1.0f, 1.0f, 1.0f });
+    T(num_log_called == 0);
+    sg_frame_stats stats = sg_query_stats().cur_frame;
+    T(stats.num_apply_stencil_ref == 3);
+    T(stats.num_apply_blend_color == 2);
+    sg_end_pass();
+    sg_commit();
+    stats = sg_query_stats().prev_frame;
+    T(stats.num_apply_stencil_ref == 3);
+    T(stats.num_apply_blend_color == 2);
+    stats = sg_query_stats().cur_frame;
+    T(stats.num_apply_stencil_ref == 0);
+    T(stats.num_apply_blend_color == 0);
+    sg_shutdown();
+}
+
+typedef struct {
+    int num_stencil_ref;
+    uint8_t ref;
+    int num_blend_color;
+    sg_color color;
+    void* user_data;
+} dyn_trace_t;
+
+static void trace_apply_stencil_ref(uint8_t ref, void* user_data) {
+    dyn_trace_t* trace = (dyn_trace_t*)user_data;
+    trace->num_stencil_ref++;
+    trace->ref = ref;
+    trace->user_data = user_data;
+}
+
+static void trace_apply_blend_color(sg_color color, void* user_data) {
+    dyn_trace_t* trace = (dyn_trace_t*)user_data;
+    trace->num_blend_color++;
+    trace->color = color;
+    trace->user_data = user_data;
+}
+
+// the trace hooks are also called outside a pass and for rejected calls
+UTEST(sokol_gfx, dyn_state_trace_hooks) {
+    setup(&(sg_desc){0});
+    dyn_trace_t trace = {0};
+    sg_install_trace_hooks(&(sg_trace_hooks){
+        .user_data = &trace,
+        .apply_stencil_ref = trace_apply_stencil_ref,
+        .apply_blend_color = trace_apply_blend_color,
+    });
+    sg_pipeline pip = create_pipeline();
+    sg_apply_stencil_ref(0xFF);
+    T(trace.num_stencil_ref == 1);
+    T(trace.ref == 0xFF);
+    T(trace.user_data == &trace);
+    sg_apply_blend_color((sg_color){ 0.1f, 0.2f, 0.3f, 0.4f });
+    T(trace.num_blend_color == 1);
+    T(trace.color.r == 0.1f);
+    T(trace.color.g == 0.2f);
+    T(trace.color.b == 0.3f);
+    T(trace.color.a == 0.4f);
+    // rejected by validation
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_stencil_ref(0x10);
+    sg_apply_blend_color((sg_color){ 0.5f, 0.6f, 0.7f, 0.8f });
+    T(num_log_called == 6);
+    T(trace.num_stencil_ref == 2);
+    T(trace.ref == 0x10);
+    T(trace.num_blend_color == 2);
+    T(trace.color.r == 0.5f);
+    // valid
+    sg_apply_pipeline(pip);
+    sg_apply_stencil_ref(0);
+    sg_apply_blend_color((sg_color){0});
+    T(num_log_called == 6);
+    T(trace.num_stencil_ref == 3);
+    T(trace.ref == 0);
+    T(trace.num_blend_color == 3);
+    T(trace.color.r == 0.0f);
+    sg_end_pass();
     sg_commit();
     sg_shutdown();
 }

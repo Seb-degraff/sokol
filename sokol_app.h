@@ -321,6 +321,12 @@
         int sapp_sample_count(void)
             Return the MSAA sample count of the default framebuffer.
 
+        const void* sapp_get_platform_window(void)
+            This is a common wrapper for getting a platform
+            specific window handle (which can then be plugged into some
+            other sokol headers). For details see sapp_macos_get_window()
+            etc...
+
         const void* sapp_metal_get_device(void)
         const void* sapp_metal_get_current_drawable(void)
         const void* sapp_metal_get_depth_stencil_texture(void)
@@ -390,8 +396,9 @@
 
         const void* sapp_android_get_native_activity(void);
         const void* sapp_android_get_native_window(void);
-            On Android, get the native activity ANativeActivity pointer,
-            or native window ANativeWindow pointer, otherwise a null pointer.
+        const void* sapp_android_get_asset_manager(void);
+            On Android, get the native activity ANativeActivity, ANativeWindow
+            or AAssetManager pointers, otherwise a null pointer.
 
     --- Implement the frame-callback function, this function will be called
         on the same thread as the init callback, but might be on a different
@@ -1859,6 +1866,8 @@ typedef struct sapp_allocator {
     _SAPP_LOGITEM_XMACRO(ANDROID_NATIVE_ACTIVITY_CREATE_SUCCESS, "NativeActivity successfully created") \
     _SAPP_LOGITEM_XMACRO(ANDROID_CHOREOGRAPHER_ENABLED, "Choreographer frame loop enabled") \
     _SAPP_LOGITEM_XMACRO(ANDROID_CHOREOGRAPHER_UNAVAILABLE, "Choreographer unavailable, using poll loop") \
+    _SAPP_LOGITEM_XMACRO(ANDROID_EGL_NO_MSAA_CONFIGS, "eglChooseConfig() returned no MSAA configs, falling back to sample_count=1") \
+    _SAPP_LOGITEM_XMACRO(ANDROID_EGL_NO_CONFIGS, "eglChooseConfig() returned no configs") \
     _SAPP_LOGITEM_XMACRO(WGPU_DEVICE_LOST, "wgpu: device lost") \
     _SAPP_LOGITEM_XMACRO(WGPU_DEVICE_LOG, "wgpu: device log") \
     _SAPP_LOGITEM_XMACRO(WGPU_DEVICE_UNCAPTURED_ERROR, "wgpu: uncaptured error") \
@@ -1897,6 +1906,8 @@ typedef struct sapp_allocator {
     _SAPP_LOGITEM_XMACRO(VULKAN_SWAPCHAIN_BIND_IMAGE_MEMORY_FAILED, "vulkan: vkBindImageMemory() for depth-stencil image failed") \
     _SAPP_LOGITEM_XMACRO(VULKAN_ACQUIRE_NEXT_IMAGE_FAILED, "vulkan: vkAcquireNextImageKHR failed") \
     _SAPP_LOGITEM_XMACRO(VULKAN_QUEUE_PRESENT_FAILED, "vulkan: vkQueuePresentKHR failed") \
+    _SAPP_LOGITEM_XMACRO(VULKAN_WAIT_FOR_FENCE_FAILED, "vulkan: vkWaitForFences failed") \
+    _SAPP_LOGITEM_XMACRO(VULKAN_FRAME_DONE_SUBMIT_FAILED, "vulkan: vkQueueSubmit for frame-done fence failed") \
     _SAPP_LOGITEM_XMACRO(IMAGE_DATA_SIZE_MISMATCH, "image data size mismatch (must be width*height*4 bytes)") \
     _SAPP_LOGITEM_XMACRO(DROPPED_FILE_PATH_TOO_LONG, "dropped file path too long (sapp_desc.max_dropped_filed_path_length)") \
     _SAPP_LOGITEM_XMACRO(CLIPBOARD_STRING_TOO_BIG, "clipboard string didn't fit into clipboard buffer") \
@@ -2115,6 +2126,10 @@ typedef struct sapp_android_desc {
     bool (*native_event_cb)(const void* native_event);
 } sapp_android_desc;
 
+typedef struct sapp_x11_desc {
+    bool (*native_event_cb)(const void* native_event);
+} sapp_x11_desc;
+
 typedef struct sapp_desc {
     void (*init_cb)(void);                  // these are the user-provided callbacks without user data
     void (*frame_cb)(void);
@@ -2157,6 +2172,7 @@ typedef struct sapp_desc {
     sapp_html5_desc html5;
     sapp_ios_desc ios;
     sapp_android_desc android;
+    sapp_x11_desc x11;
 } sapp_desc;
 
 /* HTML5 specific: request and response structs for
@@ -2310,6 +2326,9 @@ SOKOL_APP_API_DECL const char* sapp_get_dropped_file_path(int index);
 /* special run-function for SOKOL_NO_ENTRY (in standard mode this is an empty stub) */
 SOKOL_APP_API_DECL void sapp_run(const sapp_desc* desc);
 
+/* return platform specific window handle (see Sapp_win32_get_window() etc...) */
+SOKOL_APP_API_DECL const void* sapp_get_platform_window(void);
+
 /* EGL: get EGLDisplay object */
 SOKOL_APP_API_DECL const void* sapp_egl_get_display(void);
 /* EGL: get EGLContext object */
@@ -2349,6 +2368,8 @@ SOKOL_APP_API_DECL const void* sapp_x11_get_display(void);
 SOKOL_APP_API_DECL const void* sapp_android_get_native_activity(void);
 /* Android: get native window handle */
 SOKOL_APP_API_DECL const void* sapp_android_get_native_window(void);
+/* Android: get AAssetManager handle of the native activity */
+SOKOL_APP_API_DECL const void* sapp_android_get_asset_manager(void);
 
 
 #ifdef __cplusplus
@@ -2659,8 +2680,10 @@ inline void sapp_run(const sapp_desc& desc) { return sapp_run(&desc); }
     #endif
     #if __has_feature(objc_arc)
         #define _SAPP_OBJC_RELEASE(obj) { obj = nil; }
+        #define _SAPP_OBJC_RETAIN(obj) (obj)
     #else
         #define _SAPP_OBJC_RELEASE(obj) { [obj release]; obj = nil; }
+        #define _SAPP_OBJC_RETAIN(obj) [obj retain]
     #endif
 #else
     #define _SAPP_CLEAR_ARC_STRUCT(type, item) { _sapp_clear(&item, sizeof(item)); }
@@ -2836,6 +2859,7 @@ typedef struct {
 
 #if defined(SOKOL_VULKAN)
 #define _SAPP_VK_MAX_SWAPCHAIN_IMAGES (8)
+#define _SAPP_VK_NUM_ACQUIRE_SLOTS (2)
 
 typedef struct {
     VkImage img;
@@ -2863,11 +2887,12 @@ typedef struct {
     VkImageView swapchain_views[_SAPP_VK_MAX_SWAPCHAIN_IMAGES];
     _sapp_vk_swapchain_surface_t msaa;
     _sapp_vk_swapchain_surface_t depth;
-    uint32_t sync_slot;
+    uint32_t acquire_slot;
     struct {
-        VkSemaphore render_finished_sem;
         VkSemaphore present_complete_sem;
-    } sync[_SAPP_VK_MAX_SWAPCHAIN_IMAGES];
+        VkFence frame_done_fence;
+    } acquire[_SAPP_VK_NUM_ACQUIRE_SLOTS];
+    VkSemaphore render_finished_sem[_SAPP_VK_MAX_SWAPCHAIN_IMAGES];
     struct {
         PFN_vkSetDebugUtilsObjectNameEXT set_debug_utils_object_name_ext;
         PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger_ext;
@@ -2902,10 +2927,14 @@ typedef struct {
 @end
 @interface _sapp_macos_window_delegate : NSObject<NSWindowDelegate>
 @end
-#if defined(SOKOL_METAL) || defined(SOKOL_WGPU)
+#if defined(SOKOL_METAL)
     @interface _sapp_macos_view : NSView
     - (void)displayLinkFired:(id)sender;
     - (void)obscuredTimerFired:(NSTimer*)timer;
+    @end
+#elif defined(SOKOL_WGPU)
+    @interface _sapp_macos_view : NSView
+    - (void)displayLinkFired:(id)sender;
     @end
 #elif defined(SOKOL_GLCORE)
     @interface _sapp_macos_view : NSOpenGLView
@@ -4791,14 +4820,10 @@ _SOKOL_PRIVATE void _sapp_vk_create_sync_objects(void) {
     VkResult res;
     _SOKOL_UNUSED(res);
     for (uint32_t i = 0; i < _sapp.vk.num_swapchain_images; i++) {
-        SOKOL_ASSERT(0 == _sapp.vk.sync[i].present_complete_sem);
-        SOKOL_ASSERT(0 == _sapp.vk.sync[i].render_finished_sem);
-        res = vkCreateSemaphore(_sapp.vk.device, &create_info, 0, &_sapp.vk.sync[i].present_complete_sem);
-        SOKOL_ASSERT((res == VK_SUCCESS) && (_sapp.vk.sync[i].present_complete_sem));
-        _sapp_vk_set_object_label(VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_sapp.vk.sync[i].present_complete_sem, "present_complete_sem");
-        res = vkCreateSemaphore(_sapp.vk.device, &create_info, 0, &_sapp.vk.sync[i].render_finished_sem);
-        SOKOL_ASSERT((res == VK_SUCCESS) && (_sapp.vk.sync[i].render_finished_sem));
-        _sapp_vk_set_object_label(VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_sapp.vk.sync[i].render_finished_sem, "render_finished_sem");
+        SOKOL_ASSERT(0 == _sapp.vk.render_finished_sem[i]);
+        res = vkCreateSemaphore(_sapp.vk.device, &create_info, 0, &_sapp.vk.render_finished_sem[i]);
+        SOKOL_ASSERT((res == VK_SUCCESS) && _sapp.vk.render_finished_sem[i]);
+        _sapp_vk_set_object_label(VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_sapp.vk.render_finished_sem[i], "render_finished_sem");
     }
 }
 
@@ -4806,14 +4831,47 @@ _SOKOL_PRIVATE void _sapp_vk_destroy_sync_objects(void) {
     SOKOL_ASSERT(_sapp.vk.device);
     SOKOL_ASSERT(_sapp.vk.num_swapchain_images > 0);
     for (uint32_t i = 0; i < _sapp.vk.num_swapchain_images; i++) {
-        SOKOL_ASSERT(_sapp.vk.sync[i].render_finished_sem);
-        if (_sapp.vk.sync[i].present_complete_sem) {
-            vkDestroySemaphore(_sapp.vk.device, _sapp.vk.sync[i].present_complete_sem, 0);
-            _sapp.vk.sync[i].present_complete_sem = 0;
+        if (_sapp.vk.render_finished_sem[i]) {
+            vkDestroySemaphore(_sapp.vk.device, _sapp.vk.render_finished_sem[i], 0);
+            _sapp.vk.render_finished_sem[i] = 0;
         }
-        if (_sapp.vk.sync[i].render_finished_sem) {
-            vkDestroySemaphore(_sapp.vk.device, _sapp.vk.sync[i].render_finished_sem, 0);
-            _sapp.vk.sync[i].render_finished_sem = 0;
+    }
+}
+
+_SOKOL_PRIVATE void _sapp_vk_create_acquire_slots(void) {
+    SOKOL_ASSERT(_sapp.vk.device);
+    _SAPP_STRUCT(VkSemaphoreCreateInfo, sem_create_info);
+    sem_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    // NOTE: created in signalled state, so that the first wait in _sapp_vk_swapchain_next() returns immediately
+    _SAPP_STRUCT(VkFenceCreateInfo, fence_create_info);
+    fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_create_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    VkResult res;
+    _SOKOL_UNUSED(res);
+    for (uint32_t i = 0; i < _SAPP_VK_NUM_ACQUIRE_SLOTS; i++) {
+        SOKOL_ASSERT(0 == _sapp.vk.acquire[i].present_complete_sem);
+        SOKOL_ASSERT(0 == _sapp.vk.acquire[i].frame_done_fence);
+        res = vkCreateSemaphore(_sapp.vk.device, &sem_create_info, 0, &_sapp.vk.acquire[i].present_complete_sem);
+        SOKOL_ASSERT((res == VK_SUCCESS) && _sapp.vk.acquire[i].present_complete_sem);
+        _sapp_vk_set_object_label(VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_sapp.vk.acquire[i].present_complete_sem, "present_complete_sem");
+        res = vkCreateFence(_sapp.vk.device, &fence_create_info, 0, &_sapp.vk.acquire[i].frame_done_fence);
+        SOKOL_ASSERT((res == VK_SUCCESS) && _sapp.vk.acquire[i].frame_done_fence);
+        _sapp_vk_set_object_label(VK_OBJECT_TYPE_FENCE, (uint64_t)_sapp.vk.acquire[i].frame_done_fence, "frame_done_fence");
+    }
+    _sapp.vk.acquire_slot = 0;
+}
+
+_SOKOL_PRIVATE void _sapp_vk_destroy_acquire_slots(void) {
+    SOKOL_ASSERT(_sapp.vk.device);
+    // NOTE: caller must have made sure that device is idle!
+    for (uint32_t i = 0; i < _SAPP_VK_NUM_ACQUIRE_SLOTS; i++) {
+        if (_sapp.vk.acquire[i].present_complete_sem) {
+            vkDestroySemaphore(_sapp.vk.device, _sapp.vk.acquire[i].present_complete_sem, 0);
+            _sapp.vk.acquire[i].present_complete_sem = 0;
+        }
+        if (_sapp.vk.acquire[i].frame_done_fence) {
+            vkDestroyFence(_sapp.vk.device, _sapp.vk.acquire[i].frame_done_fence, 0);
+            _sapp.vk.acquire[i].frame_done_fence = 0;
         }
     }
 }
@@ -4928,17 +4986,8 @@ _SOKOL_PRIVATE void _sapp_vk_swapchain_create_surface(
 }
 
 _SOKOL_PRIVATE uint32_t _sapp_vk_swapchain_min_image_count(const VkSurfaceCapabilitiesKHR* surf_caps) {
-    // FIXME: figure out why at least 3 swapchain images are required to appease the validation layer
-    // (on the Linux Intel driver, present-mode-fifo has a surf_caps.minImageCount == 3, while
-    // on Windows surf_caps.minImageCount == 2, and using this directly causes validation layer
-    // errors about the present-complete semaphore (to reproduce simply change the '= 3' below to '= 2')
     SOKOL_ASSERT(surf_caps);
-    const uint32_t required_image_count = 3;
-    uint32_t min_image_count = surf_caps->minImageCount;
-    if (min_image_count < required_image_count) {
-        min_image_count = required_image_count;
-    }
-    return min_image_count;
+    return surf_caps->minImageCount;
 }
 
 _SOKOL_PRIVATE void _sapp_vk_create_swapchain_image_view(uint32_t image_index) {
@@ -5173,13 +5222,18 @@ _SOKOL_PRIVATE void _sapp_vk_init(void) {
     _sapp_vk_create_surface();
     _sapp_vk_pick_physical_device();
     _sapp_vk_create_device();
+    _sapp_vk_create_acquire_slots();
     _sapp_vk_create_swapchain();
 }
 
 _SOKOL_PRIVATE void _sapp_vk_discard(void) {
     SOKOL_ASSERT(_sapp.vk.device);
     vkDeviceWaitIdle(_sapp.vk.device);
-    _sapp_vk_destroy_swapchain();
+    // swapchain may be invalid while window is minimized
+    if (_sapp.vk.swapchain_valid) {
+        _sapp_vk_destroy_swapchain();
+    }
+    _sapp_vk_destroy_acquire_slots();
     _sapp_vk_destroy_device();
     _sapp_vk_destroy_surface();
     #if defined(SOKOL_DEBUG)
@@ -5203,11 +5257,22 @@ _SOKOL_PRIVATE void _sapp_vk_swapchain_next(void) {
         }
     }
     SOKOL_ASSERT(_sapp.vk.swapchain);
+    // wait until the frame which last used this acquire slot is done on the GPU,
+    // this is needed before the slot's present_complete_sem can be signalled again
+    VkFence frame_done_fence = _sapp.vk.acquire[_sapp.vk.acquire_slot].frame_done_fence;
+    VkResult wait_res;
+    do {
+        wait_res = vkWaitForFences(_sapp.vk.device, 1, &frame_done_fence, VK_TRUE, UINT64_MAX);
+    } while (wait_res == VK_TIMEOUT);
+    if (wait_res != VK_SUCCESS) {
+        _SAPP_ERROR(VULKAN_WAIT_FOR_FENCE_FAILED);
+        return;
+    }
     VkResult res = vkAcquireNextImageKHR(
         _sapp.vk.device,
         _sapp.vk.swapchain,
         UINT64_MAX,     // timeout
-        _sapp.vk.sync[_sapp.vk.sync_slot].present_complete_sem, // semaphore to signal
+        _sapp.vk.acquire[_sapp.vk.acquire_slot].present_complete_sem, // semaphore to signal
         0,  // fence to signal
         &_sapp.vk.cur_swapchain_image_index);
     // NOTE: on some configs (e.g. Linux+Intel, Windows+Intel, Windows+NVIDIA) vkAcquireNextImageKHR
@@ -5238,9 +5303,9 @@ _SOKOL_PRIVATE void _sapp_vk_present(void) {
         _SAPP_STRUCT(VkPresentInfoKHR, present_info);
         present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         present_info.waitSemaphoreCount = 1;
-        // NOTE: using the current swapchain image index here instead of `sync_slot` is *NOT* a bug! The render_finished_semaphore *must*
+        // NOTE: using the current swapchain image index here instead of `acquire_slot` is *NOT* a bug! The render_finished_semaphore *must*
         // be associated with the current swapchain image in case the swapchain implementation doesn't return swapchain images in order
-        present_info.pWaitSemaphores = &_sapp.vk.sync[_sapp.vk.cur_swapchain_image_index].render_finished_sem;
+        present_info.pWaitSemaphores = &_sapp.vk.render_finished_sem[_sapp.vk.cur_swapchain_image_index];
         present_info.swapchainCount = 1;
         present_info.pSwapchains = &_sapp.vk.swapchain;
         present_info.pImageIndices = &_sapp.vk.cur_swapchain_image_index;
@@ -5256,13 +5321,25 @@ _SOKOL_PRIVATE void _sapp_vk_present(void) {
     }
 }
 
+// signal the fence of the current acquire slot when all work submitted so far is done
+_SOKOL_PRIVATE void _sapp_vk_signal_frame_done(void) {
+    SOKOL_ASSERT(_sapp.vk.queue);
+    VkFence fence = _sapp.vk.acquire[_sapp.vk.acquire_slot].frame_done_fence;
+    VkResult res = vkResetFences(_sapp.vk.device, 1, &fence);
+    SOKOL_ASSERT(res == VK_SUCCESS);
+    res = vkQueueSubmit(_sapp.vk.queue, 0, 0, fence);
+    if (res != VK_SUCCESS) {
+        _SAPP_ERROR(VULKAN_FRAME_DONE_SUBMIT_FAILED);
+    }
+}
+
 _SOKOL_PRIVATE void _sapp_vk_frame(void) {
     _sapp_frame();
-    _sapp_vk_present();
-    if (_sapp.vk.swapchain_valid) {
-        SOKOL_ASSERT(_sapp.vk.num_swapchain_images > 0);
-        _sapp.vk.sync_slot = (_sapp.vk.sync_slot + 1) % _sapp.vk.num_swapchain_images;
+    if (_sapp.vk.swapchain_acquired) {
+        _sapp_vk_signal_frame_done();
+        _sapp.vk.acquire_slot = (_sapp.vk.acquire_slot + 1) % _SAPP_VK_NUM_ACQUIRE_SLOTS;
     }
+    _sapp_vk_present();
 }
 #endif // SOKOL_VULKAN
 
@@ -6832,7 +6909,8 @@ _SOKOL_PRIVATE void _sapp_macos_mtl_start_display_link(void) {
     SOKOL_ASSERT(nil == _sapp.mtl.obscured_timer);
     SOKOL_ASSERT(nil != _sapp.macos.view);
     const NSInteger max_fps = [NSScreen.mainScreen maximumFramesPerSecond];
-    _sapp.mtl.display_link = [_sapp.macos.view displayLinkWithTarget:_sapp.macos.view selector:@selector(displayLinkFired:)];
+    // manual retain needed with ARC disabled, see: https://github.com/floooh/sokol/issues/1677
+    _sapp.mtl.display_link = _SAPP_OBJC_RETAIN([_sapp.macos.view displayLinkWithTarget:_sapp.macos.view selector:@selector(displayLinkFired:)]);
     const float preferred_fps = max_fps / _sapp.desc.swap_interval;
     const CAFrameRateRange frame_rate_range = { preferred_fps, preferred_fps, preferred_fps };
     _sapp.mtl.display_link.preferredFrameRateRange = frame_rate_range;
@@ -6851,19 +6929,19 @@ _SOKOL_PRIVATE bool _sapp_macos_mtl_is_obscured(void) {
 
 _SOKOL_PRIVATE void _sapp_macos_mtl_start_obscured_timer(void) {
     SOKOL_ASSERT(nil == _sapp.mtl.obscured_timer);
-    _sapp.mtl.obscured_timer = [NSTimer
+    _sapp.mtl.obscured_timer = _SAPP_OBJC_RETAIN([NSTimer
         timerWithTimeInterval: _SAPP_MACOS_MTL_OBSCURED_FRAME_DURATION_IN_SECONDS
         target: _sapp.macos.view
         selector: @selector(obscuredTimerFired:)
         userInfo: nil
-        repeats: YES];
+        repeats: YES]);
     [[NSRunLoop currentRunLoop] addTimer:_sapp.mtl.obscured_timer forMode:NSRunLoopCommonModes];
 }
 
 _SOKOL_PRIVATE void _sapp_macos_mtl_stop_obscured_timer(void) {
     if (nil != _sapp.mtl.obscured_timer) {
         [_sapp.mtl.obscured_timer invalidate];
-        _sapp.mtl.obscured_timer = nil;
+        _SAPP_OBJC_RELEASE(_sapp.mtl.obscured_timer);
     }
 }
 
@@ -6911,8 +6989,7 @@ _SOKOL_PRIVATE void _sapp_macos_mtl_discard_state(void) {
     _sapp_macos_mtl_stop_display_link();
     if (nil != _sapp.mtl.display_link) {
         [_sapp.mtl.display_link invalidate];
-        // NOTE: the run loop held the only strong reference to the display link
-        _sapp.mtl.display_link = nil;
+        _SAPP_OBJC_RELEASE(_sapp.mtl.display_link);
     }
     _sapp_macos_mtl_stop_obscured_timer();
     _sapp_mtl_swapchain_destroy();
@@ -6964,7 +7041,7 @@ _SOKOL_PRIVATE double _sapp_ios_mtl_timing_frame_duration(void) {
 _SOKOL_PRIVATE void _sapp_ios_mtl_start_display_link(void) {
     SOKOL_ASSERT(nil == _sapp.mtl.display_link);
     SOKOL_ASSERT(nil != _sapp.ios.view);
-    _sapp.mtl.display_link = [CADisplayLink displayLinkWithTarget:_sapp.ios.view selector:@selector(displayLinkFired:)];
+    _sapp.mtl.display_link = _SAPP_OBJC_RETAIN([CADisplayLink displayLinkWithTarget:_sapp.ios.view selector:@selector(displayLinkFired:)]);
     const NSInteger max_fps = _sapp.ios.window.windowScene.screen.maximumFramesPerSecond;
     const float preferred_fps = (float)max_fps / (float)_sapp.desc.swap_interval;
     const CAFrameRateRange frame_rate_range = { preferred_fps, preferred_fps, preferred_fps };
@@ -6975,8 +7052,7 @@ _SOKOL_PRIVATE void _sapp_ios_mtl_start_display_link(void) {
 _SOKOL_PRIVATE void _sapp_ios_mtl_stop_display_link(void) {
     if (nil != _sapp.mtl.display_link) {
         [_sapp.mtl.display_link invalidate];
-        // NOTE: the run loop holds the only strong reference to the display link
-        _sapp.mtl.display_link = nil;
+        _SAPP_OBJC_RELEASE(_sapp.mtl.display_link);
     }
 }
 
@@ -7057,7 +7133,7 @@ _SOKOL_PRIVATE void _sapp_macos_wgpu_init(void) {
     [_sapp.macos.view updateTrackingAreas];
     _sapp.macos.view.wantsLayer = YES;
     _sapp.macos.view.layer = _sapp.macos.wgpu.mtl_layer;
-    _sapp.macos.wgpu.display_link = [_sapp.macos.view displayLinkWithTarget:_sapp.macos.view selector:@selector(displayLinkFired:)];
+    _sapp.macos.wgpu.display_link = _SAPP_OBJC_RETAIN([_sapp.macos.view displayLinkWithTarget:_sapp.macos.view selector:@selector(displayLinkFired:)]);
     float preferred_fps = max_fps / _sapp.desc.swap_interval;
     CAFrameRateRange frame_rate_range = { preferred_fps, preferred_fps, preferred_fps };
     _sapp.macos.wgpu.display_link.preferredFrameRateRange = frame_rate_range;
@@ -7068,8 +7144,7 @@ _SOKOL_PRIVATE void _sapp_macos_wgpu_init(void) {
 _SOKOL_PRIVATE void _sapp_macos_wgpu_discard_state(void) {
     if (nil != _sapp.macos.wgpu.display_link) {
         [_sapp.macos.wgpu.display_link invalidate];
-        // NOTE: the run loop held the only strong reference to the display link
-        _sapp.macos.wgpu.display_link = nil;
+        _SAPP_OBJC_RELEASE(_sapp.macos.wgpu.display_link);
     }
     _SAPP_OBJC_RELEASE(_sapp.macos.wgpu.mtl_layer);
     _sapp_wgpu_discard();
@@ -7139,19 +7214,18 @@ _SOKOL_PRIVATE void _sapp_macos_gl_init(NSRect window_rect) {
         [_sapp.macos.view setWantsBestResolutionOpenGLSurface:NO];
     }
 
-    _sapp.macos.gl.timer = [NSTimer timerWithTimeInterval:0.001
+    _sapp.macos.gl.timer = _SAPP_OBJC_RETAIN([NSTimer timerWithTimeInterval:0.001
         target:_sapp.macos.view
         selector:@selector(timerFired:)
         userInfo:nil
-        repeats:YES];
+        repeats:YES]);
     [[NSRunLoop currentRunLoop] addTimer:_sapp.macos.gl.timer forMode:NSDefaultRunLoopMode];
 }
 
 _SOKOL_PRIVATE void _sapp_macos_gl_discard_state(void) {
     if (nil != _sapp.macos.gl.timer) {
         [_sapp.macos.gl.timer invalidate];
-        // NOTE: the run loop holds the only strong reference to the timer object
-        _sapp.macos.gl.timer = nil;
+        _SAPP_OBJC_RELEASE(_sapp.macos.gl.timer);
     }
 }
 
@@ -7980,7 +8054,9 @@ _SOKOL_PRIVATE void _sapp_macos_frame(void) {
                               defer:(BOOL)flag {
     if (self = [super initWithContentRect:contentRect styleMask:style backing:backingStoreType defer:flag]) {
         #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101300
+        if (_sapp.drop.enabled) {
             [self registerForDraggedTypes:[NSArray arrayWithObject:NSPasteboardTypeFileURL]];
+        }
         #endif
     }
     return self;
@@ -7995,6 +8071,9 @@ _SOKOL_PRIVATE void _sapp_macos_frame(void) {
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (!_sapp.drop.enabled) {
+        return NO;
+    }
     #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101300
     NSPasteboard *pboard = [sender draggingPasteboard];
     if ([pboard.types containsObject:NSPasteboardTypeFileURL]) {
@@ -8052,7 +8131,7 @@ _SOKOL_PRIVATE void _sapp_macos_frame(void) {
     _SOKOL_UNUSED(rect);
     _sapp_macos_frame();
 }
-#elif defined(SOKOL_METAL) || defined(SOKOL_WGPU)
+#elif defined(SOKOL_METAL)
 - (void)displayLinkFired:(id)sender {
     _SOKOL_UNUSED(sender);
     if (!_sapp_macos_mtl_is_obscured()) {
@@ -8065,7 +8144,13 @@ _SOKOL_PRIVATE void _sapp_macos_frame(void) {
         _sapp_macos_frame();
     }
 }
+#elif defined(SOKOL_WGPU)
+- (void)displayLinkFired:(id)sender {
+    _SOKOL_UNUSED(sender);
+    _sapp_macos_frame();
+}
 #endif
+
 - (BOOL)isOpaque {
     return _sapp.desc.composite_mode == SAPP_COMPOSITEMODE_OPAQUE;
 }
@@ -11318,7 +11403,69 @@ _SOKOL_PRIVATE void _sapp_win32_destroy_custom_mouse_cursor(sapp_mouse_cursor cu
 //>>android
 #if defined(_SAPP_ANDROID)
 
-// android loop thread
+// returns false if no matching EGL config exists
+_SOKOL_PRIVATE bool _sapp_android_choose_egl_config(EGLDisplay display, int sample_count, EGLConfig* out_config) {
+    SOKOL_ASSERT(out_config);
+
+    // FIXME: composite mode is not fully supported yet
+    bool wants_alpha = _sapp.desc.composite_mode != SAPP_COMPOSITEMODE_OPAQUE;
+    bool wants_msaa = sample_count > 1;
+    bool wants_depth = _sapp.desc.depth_format != SAPP_PIXELFORMAT_NONE;
+    bool wants_stencil = _sapp.desc.depth_format == SAPP_PIXELFORMAT_DEPTH_STENCIL;
+
+    EGLint egl_samples = wants_msaa ? sample_count : 0;
+    EGLint egl_sample_buffers = wants_msaa ? 1 : 0;
+    EGLint egl_alpha_size = wants_alpha ? 8 : 0;
+    EGLint egl_depth_size = wants_depth ? 24 : 0;
+    EGLint egl_stencil_size = wants_stencil ? 8 : 0;
+    const EGLint cfg_attributes[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, egl_alpha_size,
+        EGL_DEPTH_SIZE, egl_depth_size,
+        EGL_STENCIL_SIZE, egl_stencil_size,
+        EGL_SAMPLE_BUFFERS, egl_sample_buffers,
+        EGL_SAMPLES, egl_samples,
+        EGL_NONE,
+    };
+    EGLConfig available_cfgs[32];
+    EGLint cfg_count = 0;
+    if (!eglChooseConfig(display, cfg_attributes, available_cfgs, 32, &cfg_count)) {
+        return false;
+    }
+    if (0 == cfg_count) {
+        return false;
+    }
+    SOKOL_ASSERT(cfg_count <= 32);
+
+    // find config with 8-bit rgb buffer if available, ndk sample does not trust egl spec
+    *out_config = available_cfgs[0];
+    for (int i = 0; i < cfg_count; ++i) {
+        EGLConfig c = available_cfgs[i];
+        EGLint r, g, b, a, d, s, n;
+        if (eglGetConfigAttrib(display, c, EGL_RED_SIZE, &r) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_GREEN_SIZE, &g) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_BLUE_SIZE, &b) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_ALPHA_SIZE, &a) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_DEPTH_SIZE, &d) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_STENCIL_SIZE, &s) == EGL_TRUE &&
+            eglGetConfigAttrib(display, c, EGL_SAMPLES, &n) == EGL_TRUE &&
+            (r == 8) && (g == 8) && (b == 8) &&
+            (a == egl_alpha_size) &&
+            (d == egl_depth_size) &&
+            (s == egl_stencil_size) &&
+            (n == egl_samples))
+        {
+            *out_config = c;
+            break;
+        }
+    }
+    return true;
+}
+
 _SOKOL_PRIVATE bool _sapp_android_init_egl(void) {
     SOKOL_ASSERT(_sapp.android.display == EGL_NO_DISPLAY);
     SOKOL_ASSERT(_sapp.android.context == EGL_NO_CONTEXT);
@@ -11331,57 +11478,16 @@ _SOKOL_PRIVATE bool _sapp_android_init_egl(void) {
         return false;
     }
 
-    // FIXME: composite mode is not fully supported yet
-    bool wants_alpha = _sapp.desc.composite_mode != SAPP_COMPOSITEMODE_OPAQUE;
-    bool wants_msaa = _sapp.desc.sample_count > 1;
-    bool wants_depth = _sapp.desc.depth_format != SAPP_PIXELFORMAT_NONE;
-    bool wants_stencil = _sapp.desc.depth_format == SAPP_PIXELFORMAT_DEPTH_STENCIL;
-
-    EGLint sample_buffers = wants_msaa ? 1 : 0;
-    EGLint sample_count = wants_msaa ? _sapp.desc.sample_count : 0;
-    EGLint alpha_size = wants_alpha ? 8 : 0;
-    EGLint depth_size = wants_depth ? 24 : 0;
-    EGLint stencil_size = wants_stencil ? 8 : 0;
-    const EGLint cfg_attributes[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, alpha_size,
-        EGL_DEPTH_SIZE, depth_size,
-        EGL_STENCIL_SIZE, stencil_size,
-        EGL_SAMPLE_BUFFERS, sample_buffers,
-        EGL_SAMPLES, sample_count,
-        EGL_NONE,
-    };
-    EGLConfig available_cfgs[32];
-    EGLint cfg_count;
-    eglChooseConfig(display, cfg_attributes, available_cfgs, 32, &cfg_count);
-    SOKOL_ASSERT(cfg_count > 0);
-    SOKOL_ASSERT(cfg_count <= 32);
-
-    /* find config with 8-bit rgb buffer if available, ndk sample does not trust egl spec */
-    EGLConfig config = available_cfgs[0];
-    for (int i = 0; i < cfg_count; ++i) {
-        EGLConfig c = available_cfgs[i];
-        EGLint r, g, b, a, d, s, n;
-        if (eglGetConfigAttrib(display, c, EGL_RED_SIZE, &r) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_GREEN_SIZE, &g) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_BLUE_SIZE, &b) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_ALPHA_SIZE, &a) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_DEPTH_SIZE, &d) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_STENCIL_SIZE, &s) == EGL_TRUE &&
-            eglGetConfigAttrib(display, c, EGL_SAMPLES, &n) == EGL_TRUE &&
-            (r == 8) && (g == 8) && (b == 8) &&
-            (a == alpha_size) &&
-            (d == depth_size) &&
-            (s == stencil_size) &&
-            (n == sample_count))
-        {
-            config = c;
-            break;
-        }
+    EGLConfig config = 0;
+    bool has_config = _sapp_android_choose_egl_config(display, _sapp.desc.sample_count, &config);
+    if (!has_config && (_sapp.desc.sample_count > 1)) {
+        // no MSAA configs (e.g. running emulator), try again without MSAA
+        _SAPP_WARN(ANDROID_EGL_NO_MSAA_CONFIGS);
+        _sapp.desc.sample_count = 1;
+        has_config = _sapp_android_choose_egl_config(display, 1, &config);
+    }
+    if (!has_config) {
+        _SAPP_PANIC(ANDROID_EGL_NO_CONFIGS);
     }
 
     EGLint ctx_attributes[] = {
@@ -11393,7 +11499,6 @@ _SOKOL_PRIVATE bool _sapp_android_init_egl(void) {
     if (context == EGL_NO_CONTEXT) {
         return false;
     }
-
     _sapp.android.config = config;
     _sapp.android.display = display;
     _sapp.android.context = context;
@@ -14480,6 +14585,9 @@ _SOKOL_PRIVATE void _sapp_x11_on_selectionrequest(XEvent* event) {
 }
 
 _SOKOL_PRIVATE void _sapp_x11_process_event(XEvent* event) {
+    if (_sapp.desc.x11.native_event_cb && _sapp.desc.x11.native_event_cb(event)) {
+        return;
+    }
     switch (event->type) {
         case GenericEvent:
             _sapp_x11_on_genericevent(event);
@@ -15113,10 +15221,8 @@ _SOKOL_PRIVATE sapp_swapchain _sapp_acquire_swapchain(void) {
         }
         res.vulkan.depth_stencil_image = (const void*) _sapp.vk.depth.img;
         res.vulkan.depth_stencil_view = (const void*) _sapp.vk.depth.view;
-        // NOTE: using the current swapchain image index here is *NOT* a bug! The render_finished_semaphore *must*
-        // be associated with its swapchain image in case the swapchain implementation doesn't return swapchain images in order
-        res.vulkan.render_finished_semaphore = _sapp.vk.sync[img_idx].render_finished_sem;
-        res.vulkan.present_complete_semaphore = _sapp.vk.sync[_sapp.vk.sync_slot].present_complete_sem;
+        res.vulkan.render_finished_semaphore = _sapp.vk.render_finished_sem[img_idx];
+        res.vulkan.present_complete_semaphore = _sapp.vk.acquire[_sapp.vk.acquire_slot].present_complete_sem;
     #endif
     #if defined(_SAPP_ANY_GL)
         res.gl.framebuffer = _sapp.gl.framebuffer;
@@ -15233,9 +15339,34 @@ _SOKOL_PRIVATE const void* _sapp_android_get_native_activity(void) {
     #endif
 }
 
+_SOKOL_PRIVATE const void* _sapp_android_get_asset_manager(void) {
+    #if defined(_SAPP_ANDROID)
+        SOKOL_ASSERT(_sapp.android.activity);
+        return (void*)_sapp.android.activity->assetManager;
+    #else
+        return 0;
+    #endif
+}
+
 _SOKOL_PRIVATE const void* _sapp_android_get_native_window(void) {
     #if defined(_SAPP_ANDROID)
         return (void*)_sapp.android.current.window;
+    #else
+        return 0;
+    #endif
+}
+
+_SOKOL_PRIVATE const void* _sapp_get_platform_window(void) {
+    #if defined(_SAPP_MACOS)
+        return _sapp_macos_get_window();
+    #elif defined(_SAPP_IOS)
+        return _sapp_ios_get_window();
+    #elif defined(_SAPP_WIN32)
+        return _sapp_win32_get_hwnd();
+    #elif defined(_SAPP_LINUX)
+        return _sapp_x11_get_window();
+    #elif defined(_SAPP_ANDROID)
+        return _sapp_android_get_native_window();
     #else
         return 0;
     #endif
@@ -15562,6 +15693,11 @@ SOKOL_API_IMPL sapp_swapchain sapp_acquire_swapchain(void) {
     return _sapp_acquire_swapchain();
 }
 
+SOKOL_API_IMPL const void* sapp_get_platform_window(void) {
+    SOKOL_ASSERT(_sapp.valid);
+    return _sapp_get_platform_window();
+}
+
 SOKOL_API_IMPL const void* sapp_macos_get_window(void) {
     SOKOL_ASSERT(_sapp.valid);
     return _sapp_macos_get_window();
@@ -15626,6 +15762,11 @@ SOKOL_API_IMPL const void* sapp_android_get_native_activity(void) {
 SOKOL_API_IMPL const void* sapp_android_get_native_window(void) {
     SOKOL_ASSERT(_sapp.valid);
     return _sapp_android_get_native_window();
+}
+
+SOKOL_API_IMPL const void* sapp_android_get_asset_manager(void) {
+    SOKOL_ASSERT(_sapp.valid);
+    return _sapp_android_get_asset_manager();
 }
 
 SOKOL_API_IMPL void sapp_html5_ask_leave_site(bool ask) {

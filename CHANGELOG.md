@@ -1,5 +1,131 @@
 ## Updates
 
+### 23-Dec-2026
+
+- sokol_gfx.h: new 'dynamic state' functions `sg_apply_stencil_ref(uint8_t sref)`
+  and `sg_apply_blend_color(sg_color color)` (this is the only pipeline state
+  that's dynamic in all backend 3D APIs). Both stencil-ref and blend-color
+  are still part of `sg_pipeline` objects, the new functions should be called
+  after an `sg_apply_pipeline()` and the updated stencil-ref and blend-color
+  are valid until the next call to `sg_apply_pipeline()`.
+- sokol_cmdbuf.h: likewise, new functions `scb_apply_stencil_ref()` and
+  `scb_apply_blend_color()`.
+- a new sample (and actually first sample which uses stencil buffer features):
+  [stencilref-sapp](https://floooh.github.io/sokol-html5/player.html?name=stencilref),
+  this uses the new `sg_apply_stencil_ref()` call
+- the sample [blend-playground](https://floooh.github.io/sokol-html5/player.html?name=blend-playground) has been updated to call `sg_apply_blend_color()` instead of
+recreating the pipeline object when the blend color changes
+
+    PR: https://github.com/floooh/sokol/pull/1686
+
+- sokol_app.h vk: fixed a gnarly wart in the vulkan swapchain code
+  (TL;DR: on some configs, frame latency may now be reduced by one frame)
+- sokol_app.h vk: fixed assert when quitting app while minimized
+  (this would attempt to destroy an already destroyed swapchain)
+
+    PR: https://github.com/floooh/sokol/pull/1688
+
+### 22-Dec-2026
+
+- sokol_fetch.h android: sokol-fetch can now load data through the Android
+  AAssetManager. You provide an AAssetManager pointer in the `sfetch_setup`
+  call via `sfetch_desc_t.android.asset_manager` and then pass relative
+  paths into `sfetch_send()`. Relative paths will be handled by the asset
+  manager, while absolute paths use the regular file i/o funcitions.
+- sokol_app.h: a new helper function `sapp_android_get_asset_manager()`
+  which returns a type-erased pointer to the AAssetManager object owned
+  by the native activity.
+- sokol_app.h android: when EGL initialization fails because the target doesn't
+  support MSAA (e.g. the Android emulator), the code will now fall back to
+  a no-MSAA configuration (tl;dr: this makes the Android emulator work even
+  for code that requests an MSAA swapchain)
+
+  PR: https://github.com/floooh/sokol/pull/1685
+
+### 21-Dec-2026
+
+sokol_app.h linux: The Linux backend now has a platform-specific
+callback for native events which can be set via `sapp_desc.android.native_event_callback`.
+This can be used to intercept platform events before sokol-app processes them, or
+handle events which are ignored by sokol-app.
+
+Thanks to @jiangbo for the PR (https://github.com/floooh/sokol/pull/1683).
+
+### 20-Dec-2026
+
+Added a new header sokol_filedialog.h: this wraps the system file dialogs
+for Windows, macOS and Linux, and also has 'best effort' web support
+(and this is the main reason why this header exists, most existing
+filedialog wrappers don't support the web platform).
+
+On the web, Chromium specific features are used to get feature parity
+with native platforms, but a fallback solution for Firefox and Safari
+has been implemented as well (TL;DR: those don't support file picking
+for save operations).
+
+More details in the header documentation: [sokol_filedialog.h](https://github.com/floooh/sokol/blob/master/sokol_filedialog.h), and the new sample [filedialog-sapp](https://floooh.github.io/sokol-html5/player.html?name=filedialog).
+
+Plus some sokol_app.h changes:
+
+- A new function `const void* sapp_get_platform_window(void)`, this returns
+a type-erased platform-specific window handle, basically a common wrapper
+for the existing functions (like `sapp_win32_get_hwnd()`, `sapp_x11_get_window()` etc).
+- A small fix on macOS: when dragging a file over the application window, the
+mouse cursor no longer changes to indicate that the drop will be accepted when
+`sapp_desc.enable_dragndrop` is false.
+
+PR: https://github.com/floooh/sokol/pull/1681
+
+### 18-Dec-2026
+
+sokol_imgui.h: some tweaks to improve touch input behaviour:
+
+- sokol_imgui.h will now automatically manage `ImGuiStyle.TouchExtraPadding`
+  when touch input is detected (default padding is 8px), this can be tweaked
+  via the new config fields `simgui_desc_t.touch_extra_padding` and
+  `simgui_desc_t.disable_touch_extra_padding`.
+- edge-resizing is disabled when touch input is detected, this is because the
+  edge-resize-handles are stealing input from the close button which made closing
+  windows via touch input almost impossible (especially with the increased padding)
+- the sokol-app events `SAPP_EVENTTYPE_TOUCHES_ENDED` and
+  `SAPP_EVENTTYPE_TOUCHES_CANCELLED` now send an extra touch position event
+  `[-FLT_MAX,-FLT_MAX]`, this prevents tooltips from opening and then getting
+  stuck
+
+PR: https://github.com/floooh/sokol/pull/1682
+
+### 13-Dec-2026
+
+- sokol_imgui.h macos/win: improve text input with Option/AltGr modifiers
+  on non-English keyboard layouts (for instance typing `[]{}` with a
+  German keyboard layout into ImGui widgets is now possible)
+
+  PR: https://github.com/floooh/sokol/pull/1680
+
+- sokol_gfx.h: validation for redundant sg_apply_bindings() and
+  sg_apply_uniform() calls has been relaxed:
+  - `sg_apply_uniforms()` on a uniform slot that's not used by a shader
+    is now a silent no-op instead of a validation error
+  - likewise, calling `sg_apply_bindings()` on a shader that doesn't
+    expect any bindings is no longer a validation error (which also
+    had a misleading validation message)
+
+  PR: https://github.com/floooh/sokol/pull/1679
+
+### 12-Dec-2026
+
+- sokol_app.h macos/ios: fixed a regression-crash on shutdown on older
+  macOS versions (e.g. macOS 15) when sokol_app.h is compiled without
+  ARC (the display link object required a manual retain to bump the
+  refcount).
+
+  Many thanks to @KTRosenberg for reporting the issue!
+
+  Issue: https://github.com/floooh/sokol/issues/1677
+
+  PR: https://github.com/floooh/sokol/pull/1678
+
+
 ### 11-Dec-2026
 
 - sokol_gfx.h various bugfixes in the Metal backend:
